@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 FROM --platform=$BUILDPLATFORM rust:1-bookworm AS builder
 ARG BUILDARCH
 ARG TARGETARCH
@@ -40,7 +40,7 @@ RUN case "$TARGETARCH" in \
       cp target/release/gofile-dl /src/gofile-dl; \
     fi
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 WORKDIR /app
 
