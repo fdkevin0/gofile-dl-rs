@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.0](https://github.com/fdkevin0/gofile-dl-rs/compare/v0.1.1...v0.2.0) (2026-12-26)
+
+
+### Features
+
+* allow supplying password on passwordRequired and show dest dir on task cards ([#7](https://github.com/fdkevin0/gofile-dl-rs/issues/7)) ([5d2d97c](https://github.com/fdkevin0/gofile-dl-rs/commit/5d2d97c17664a3727ae71cd22ca8200e04b85317))
+* **downloader:** skip existing local files matching remote MD5 ([#15](https://github.com/fdkevin0/gofile-dl-rs/issues/15)) ([a7b5322](https://github.com/fdkevin0/gofile-dl-rs/commit/a7b5322b5c4c3cca95345ace18c98d1eb9b2584a))
+* **web:** support downloading multiple GoFile URLs one per line ([#13](https://github.com/fdkevin0/gofile-dl-rs/issues/13)) ([36a93b2](https://github.com/fdkevin0/gofile-dl-rs/commit/36a93b216903694c13ca3360f2037e9a28cd9f1b))
+
 ## [0.1.1](https://github.com/fdkevin0/gofile-dl-rs/compare/v0.1.0...v0.1.1) (2026-11-19)
 
 
