@@ -183,6 +183,9 @@ pub struct ContentChild {
     /// Optional reported byte size.
     #[serde(default)]
     pub size: Option<u64>,
+    /// Optional reported MD5 hex digest.
+    #[serde(default)]
+    pub md5: Option<String>,
 }
 
 fn default_item_type() -> String {
@@ -205,6 +208,12 @@ pub struct ContentNode {
     /// Direct download link when `node_type != "folder"`.
     #[serde(default)]
     pub link: Option<String>,
+    /// Optional reported byte size when `node_type != "folder"`.
+    #[serde(default)]
+    pub size: Option<u64>,
+    /// Optional reported MD5 hex digest when `node_type != "folder"`.
+    #[serde(default)]
+    pub md5: Option<String>,
     /// Password validation status (`"passwordOk"` on valid or public shares).
     #[serde(rename = "passwordStatus", default = "default_password_ok")]
     pub password_status: String,

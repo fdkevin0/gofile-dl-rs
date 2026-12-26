@@ -19,7 +19,9 @@ use crate::error::GoFileError;
 use crate::sanitize::{safe_child_path, DEFAULT_FOLDER_PATTERNS};
 use crate::token::parse_content_id;
 use crate::tracker::DownloadTracker;
+use md5::{Digest, Md5};
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 /// Configuration for a single file or recursive folder download operation.
@@ -88,7 +90,7 @@ pub struct DownloadSummary {
     pub root_path: PathBuf,
     /// Number of files downloaded over HTTP.
     pub files_downloaded: usize,
-    /// Number of files skipped due to incremental sync tracking.
+    /// Number of files skipped due to incremental sync tracking or matching local MD5.
     pub files_skipped: usize,
     /// Number of child files that failed permanently.
     pub files_failed: usize,
@@ -239,6 +241,8 @@ fn execute_node<T: HttpTransport>(
                     child_id,
                     &child.name,
                     child.link.as_deref(),
+                    child.size,
+                    child.md5.as_deref(),
                     &folder_path,
                     options,
                     hooks,
@@ -257,6 +261,8 @@ fn execute_node<T: HttpTransport>(
             content_id,
             &node.name,
             node.link.as_deref(),
+            node.size,
+            node.md5.as_deref(),
             parent_dir,
             options,
             hooks,
@@ -284,6 +290,8 @@ fn download_tracked_file<T: HttpTransport>(
     file_id: &str,
     raw_name: &str,
     link_opt: Option<&str>,
+    remote_size: Option<u64>,
+    remote_md5: Option<&str>,
     parent_dir: &Path,
     options: &DownloadOptions,
     hooks: &dyn ProgressHooks,
@@ -305,6 +313,16 @@ fn download_tracked_file<T: HttpTransport>(
             summary.files_skipped += 1;
             return Ok(file_path);
         }
+    }
+    if let Some(matched_size) = local_file_matches_md5(&file_path, remote_size, remote_md5, hooks)?
+    {
+        let _ = fs::remove_file(part_file_path(&file_path));
+        if let Some(trk) = tracker {
+            trk.mark_downloaded(file_id, raw_name)?;
+        }
+        hooks.on_file_progress(&file_path, 100, Some(matched_size), None);
+        summary.files_skipped += 1;
+        return Ok(file_path);
     }
 
     let Some(link) = link_opt.filter(|l| !l.is_empty()) else {
@@ -360,4 +378,65 @@ fn resolve_folder_path(
         }
     }
     Ok(default_path)
+}
+
+fn local_file_matches_md5(
+    path: &Path,
+    expected_size: Option<u64>,
+    expected_md5: Option<&str>,
+    hooks: &dyn ProgressHooks,
+) -> Result<Option<u64>, GoFileError> {
+    let Some(expected) = expected_md5.and_then(parse_md5_hex) else {
+        return Ok(None);
+    };
+    let Ok(meta) = fs::metadata(path) else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let len = meta.len();
+    if expected_size.is_some_and(|s| s != len) {
+        return Ok(None);
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return Ok(None);
+    };
+    let mut hasher = Md5::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if hooks.is_cancelled() {
+            return Err(GoFileError::Cancelled);
+        }
+        let read = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Ok(None),
+        };
+        hasher.update(&buf[..read]);
+    }
+    let digest: [u8; 16] = hasher.finalize().into();
+    Ok((digest == expected).then_some(len))
+}
+
+fn parse_md5_hex(hex: &str) -> Option<[u8; 16]> {
+    let bytes = hex.trim().as_bytes();
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (dst, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        *dst = (decode_hex_nibble(pair[0])? << 4) | decode_hex_nibble(pair[1])?;
+    }
+    Some(out)
+}
+
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }

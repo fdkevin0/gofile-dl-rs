@@ -152,6 +152,7 @@ async fn mock_contents(
                         name: format!("part-{i:04}.txt"),
                         link: Some(format!("{}/download/part-{i:04}.txt", st.base_url)),
                         size: Some(5),
+                        md5: None,
                     },
                 );
             }
@@ -164,6 +165,7 @@ async fn mock_contents(
                         name: format!("part-{i:04}.txt"),
                         link: Some(format!("{}/download/part-{i:04}.txt", st.base_url)),
                         size: Some(5),
+                        md5: None,
                     },
                 );
             }
@@ -369,6 +371,8 @@ fn test_regressions_incremental_single_file_emoji_pattern_and_new_failures() {
         node_type: "file".to_string(),
         name: "movie.mkv".to_string(),
         link: Some("https://cdn/movie.mkv".to_string()),
+        size: None,
+        md5: None,
         password_status: "passwordOk".to_string(),
         children_count: None,
         children: BTreeMap::new(),
@@ -405,12 +409,15 @@ fn test_regressions_incremental_single_file_emoji_pattern_and_new_failures() {
             name: "ep1.mp4".to_string(),
             link: Some("https://cdn/ep1.mp4".to_string()),
             size: Some(4),
+            md5: None,
         },
     );
     let folder_root = ContentNode {
         node_type: "folder".to_string(),
         name: "🔥HOT Drama S01".to_string(),
         link: None,
+        size: None,
+        md5: None,
         password_status: "passwordOk".to_string(),
         children_count: Some(1),
         children: children.clone(),
@@ -444,6 +451,7 @@ fn test_regressions_incremental_single_file_emoji_pattern_and_new_failures() {
             name: "ep2.mp4".to_string(),
             link: Some("https://cdn/ep2.mp4".to_string()),
             size: Some(4),
+            md5: None,
         },
     );
     let mut client_fail = GoFileClient::new(
