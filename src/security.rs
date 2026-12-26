@@ -94,18 +94,24 @@ fn compute_hmac_hex(secret: &str, payload: &str) -> String {
 }
 
 fn verify_hmac_hex(secret: &str, payload: &str, sig_hex: &str) -> bool {
-    if sig_hex.len() != 64 || !sig_hex.is_ascii() {
+    if sig_hex.len() != 64
+        || !sig_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return false;
     }
     let mut sig = [0u8; 32];
     for (dst, chunk) in sig.iter_mut().zip(sig_hex.as_bytes().chunks_exact(2)) {
-        let Ok(pair) = std::str::from_utf8(chunk) else {
-            return false;
+        let hi = match chunk[0] {
+            b'0'..=b'9' => chunk[0] - b'0',
+            _ => chunk[0] - b'a' + 10,
         };
-        let Ok(byte) = u8::from_str_radix(pair, 16) else {
-            return false;
+        let lo = match chunk[1] {
+            b'0'..=b'9' => chunk[1] - b'0',
+            _ => chunk[1] - b'a' + 10,
         };
-        *dst = byte;
+        *dst = (hi << 4) | lo;
     }
     let Ok(mut mac) = HmacSha256::new_from_slice(hmac_key(secret)) else {
         return false;
@@ -170,7 +176,7 @@ pub fn verify_basic_auth(auth_header: Option<&str>, auth_cfg: &AuthConfig) -> bo
     let Some((user, pass)) = decoded.split_once(':') else {
         return false;
     };
-    constant_time_str_eq(user, &auth_cfg.username) && constant_time_str_eq(pass, &auth_cfg.password)
+    constant_time_str_eq(user, &auth_cfg.username) & constant_time_str_eq(pass, &auth_cfg.password)
 }
 
 /// Renders `templates/index.html` (preferring an on-disk override if present),

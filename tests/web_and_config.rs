@@ -90,6 +90,21 @@ fn test_config_retries_clamp_and_security_rejections() {
     ));
     assert!(!verify_csrf_token("100.nonce.sig", "sec", &strict_csrf));
 
+    // Reject non-canonical uppercase hex and `+`-prefixed hex signatures (valid HMAC for
+    // `"1700000000.n0"` with secret `"sec"` starts with byte `0x00`).
+    let no_expiry = CsrfConfig {
+        enabled: true,
+        time_limit: 0,
+    };
+    let canonical =
+        "1700000000.n0.0079f773b54b0efa5f764bf62fe3dd06605726b6b172d00e7c497d2191578456";
+    let upper = "1700000000.n0.0079F773B54B0EFA5F764BF62FE3DD06605726B6B172D00E7C497D2191578456";
+    let plus_prefixed =
+        "1700000000.n0.+079f773b54b0efa5f764bf62fe3dd06605726b6b172d00e7c497d2191578456";
+    assert!(verify_csrf_token(canonical, "sec", &no_expiry));
+    assert!(!verify_csrf_token(upper, "sec", &no_expiry));
+    assert!(!verify_csrf_token(plus_prefixed, "sec", &no_expiry));
+
     let auth = AuthConfig {
         enabled: true,
         username: "u".to_string(),
@@ -1520,4 +1535,55 @@ async fn start_endpoint_spawns_deduplicated_tasks_for_multiline_urls() {
     assert_eq!(map.len(), 2);
     assert_eq!(map[tid1].url, "https://gofile.io/d/alpha1");
     assert_eq!(map[tid2].url, "https://gofile.io/d/beta2");
+}
+
+#[tokio::test]
+async fn start_endpoint_rejects_empty_url_malformed_multipart_and_unsupported_content_type() {
+    let tmp = tempdir().unwrap();
+    let (app, cfg, _) = build_test_app_with_tasks(tmp.path(), false, Arc::new(|_, _, _| Ok(())));
+    let csrf = generate_csrf_token(&cfg.secret_key);
+
+    let r_empty = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/start")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header("X-CSRFToken", &csrf)
+                .body(Body::from("url=+++"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_empty.status(), StatusCode::BAD_REQUEST);
+
+    let r_bad_mp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/start")
+                .header(header::CONTENT_TYPE, "multipart/form-data")
+                .header("X-CSRFToken", &csrf)
+                .body(Body::from("not-multipart"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_bad_mp.status(), StatusCode::BAD_REQUEST);
+
+    let r_unsupported = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/start")
+                .header(header::CONTENT_TYPE, "text/plain")
+                .header("X-CSRFToken", &csrf)
+                .body(Body::from("url=https://gofile.io/d/abc"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_unsupported.status(), StatusCode::BAD_REQUEST);
 }

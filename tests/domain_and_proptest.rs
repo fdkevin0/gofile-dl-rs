@@ -117,6 +117,37 @@ fn test_tracker_persistence_and_renamed_folder_resolution() {
     assert!(!reloaded.is_downloaded("f10", "ep02.mkv"));
 }
 
+#[test]
+fn test_folder_normalizer_builtin_and_custom_prefix_rules() {
+    let default_norm = FolderNormalizer::new(None);
+    assert_eq!(
+        default_norm.normalize("*** NEW FILES in Drama S02"),
+        "Drama S02"
+    );
+    assert_eq!(default_norm.normalize("*** Drama S02"), "Drama S02");
+    assert_eq!(default_norm.normalize("⭐ Drama S02"), "Drama S02");
+    assert_eq!(
+        default_norm.normalize("new files in Drama S02"),
+        "Drama S02"
+    );
+    // Missing whitespace after "in" must not strip into the folder name.
+    assert_eq!(
+        default_norm.normalize("⭐NEW FILES inShow"),
+        "NEW FILES inShow"
+    );
+
+    // Later pipe entries take precedence before earlier entries; spaces allow arbitrary whitespace.
+    let custom = FolderNormalizer::new(Some("🔥HOT |⭐NEW FILES in "));
+    assert_eq!(
+        custom.normalize("🔥HOT ⭐ NEW FILES in Series_S01 "),
+        "Series_S01"
+    );
+    assert_eq!(
+        custom.normalize("⭐NEW   FILES   in 🔥HOT Series_S01"),
+        "Series_S01"
+    );
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 

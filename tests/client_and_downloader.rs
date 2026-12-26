@@ -375,3 +375,47 @@ fn test_nested_subfolders_empty_and_linkless_children() {
         b"TWO"
     );
 }
+
+#[test]
+fn test_embedded_json_scanner_referer_retry_and_root_file_errors() {
+    use gofile_dl::transport::extract_embedded_content_json;
+
+    // `var content = {...}`, invalid first match skipped, and `};` inside JSON string preserved.
+    let html_var = r#"<script>contentData = {not valid}; var  content = {"type":"file","name":"a};b.zip","link":"https://s/1"};</script>"#;
+    let parsed = extract_embedded_content_json(html_var).unwrap();
+    assert_eq!(parsed.name, "a};b.zip");
+
+    // `retry_api_with_page_referer` success path, `error-notFound`, `error-rateLimit` exhaustion,
+    // and linkless root file error propagation in `download_tracked_file`.
+    let mock = MockTransport::default();
+    mock.gets.lock().unwrap().extend([
+        // Web fallback succeeds on referer-retried API call -> returns linkless root file.
+        Ok(r#"{"status":"error-notPremium"}"#.to_string()),
+        Ok(r#"{"status":"error-notPremium"}"#.to_string()),
+        Ok("<html></html>".to_string()),
+        Ok(r#"{"status":"ok","data":{"type":"file","name":"nolink.bin"}}"#.to_string()),
+        // error-notFound
+        Ok(r#"{"status":"error-notFound"}"#.to_string()),
+        // error-rateLimit exhausted across all 4 attempts
+        Ok(r#"{"status":"error-rateLimit"}"#.to_string()),
+        Ok(r#"{"status":"error-rateLimit"}"#.to_string()),
+        Ok(r#"{"status":"error-rateLimit"}"#.to_string()),
+        Ok(r#"{"status":"error-rateLimit"}"#.to_string()),
+    ]);
+
+    let tmp = tempdir().unwrap();
+    let mut client = GoFileClient::new(mock, None, WebsiteTokenConfig::default());
+    let opts = DownloadOptions::new(tmp.path());
+    assert!(matches!(
+        execute_download(&mut client, "webok1", &opts, &NoopHooks),
+        Err(GoFileError::Download { .. })
+    ));
+    assert!(matches!(
+        client.fetch_contents("missing1", None),
+        Err(GoFileError::ContentNotFound(_))
+    ));
+    assert!(matches!(
+        client.fetch_contents("rl1", None),
+        Err(GoFileError::RateLimited(_))
+    ));
+}
