@@ -800,50 +800,33 @@
             );
             filteredTasks.sort((a, b) => b[1].timestamp - a[1].timestamp);
 
+            const appendGroup = (headerClass, icon, label, items) => {
+              if (!items || !items.length) return;
+              const header = document.createElement("div");
+              header.className = `category-header ${headerClass}`;
+              header.innerHTML = `<i class="bi bi-${icon} me-2"></i>${label} (${items.length})`;
+              panel.appendChild(header);
+              items.forEach(([taskId, info]) =>
+                panel.appendChild(createTaskCard(taskId, info)),
+              );
+            };
+
             if (groupOption === "status") {
-              const groupedTasks = {};
+              const grouped = {};
               filteredTasks.forEach(([taskId, info]) => {
                 const status = info.status || "unknown";
-                (groupedTasks[status] = groupedTasks[status] || []).push([
-                  taskId,
-                  info,
-                ]);
+                (grouped[status] = grouped[status] || []).push([taskId, info]);
               });
-              const statusOrder = [
-                "running",
-                "paused",
-                "completed",
-                "error",
-                "cancelled",
-                "unknown",
-              ];
-              const statusLabels = {
-                running: "Active",
-                paused: "Paused",
-                completed: "Completed",
-                error: "Error",
-                cancelled: "Cancelled",
-                unknown: "Unknown",
-              };
-              const headerStyle = {
-                running: "bg-warning text-dark",
-                paused: "bg-info text-dark",
-                completed: "bg-success text-white",
-                error: "bg-danger text-white",
-                cancelled: "bg-secondary text-white",
-                unknown: "bg-light text-dark",
-              };
-              statusOrder.forEach((status) => {
-                if (groupedTasks[status] && groupedTasks[status].length) {
-                  const header = document.createElement("div");
-                  header.className = `category-header ${headerStyle[status] || "bg-light"}`;
-                  header.innerHTML = `<i class="bi bi-collection me-2"></i>${statusLabels[status]} Tasks (${groupedTasks[status].length})`;
-                  panel.appendChild(header);
-                  groupedTasks[status].forEach(([taskId, info]) =>
-                    panel.appendChild(createTaskCard(taskId, info)),
-                  );
-                }
-              });
+              [
+                ["running", "Active Tasks", "bg-warning text-dark"],
+                ["paused", "Paused Tasks", "bg-info text-dark"],
+                ["completed", "Completed Tasks", "bg-success text-white"],
+                ["error", "Error Tasks", "bg-danger text-white"],
+                ["cancelled", "Cancelled Tasks", "bg-secondary text-white"],
+                ["unknown", "Unknown Tasks", "bg-light text-dark"],
+              ].forEach(([key, label, cls]) =>
+                appendGroup(cls, "collection", label, grouped[key]),
+              );
             } else if (groupOption === "date") {
               const today = new Date();
               today.setHours(0, 0, 0, 0);
@@ -851,38 +834,32 @@
               yesterday.setDate(yesterday.getDate() - 1);
               const thisWeek = new Date(today);
               thisWeek.setDate(thisWeek.getDate() - 7);
-              const dateGroups = {
-                today: [],
-                yesterday: [],
-                thisWeek: [],
-                older: [],
-              };
+              const groups = { today: [], yesterday: [], thisWeek: [], older: [] };
               filteredTasks.forEach(([taskId, info]) => {
-                const taskDate = new Date(info.timestamp * 1000);
-                if (taskDate >= today) dateGroups.today.push([taskId, info]);
-                else if (taskDate >= yesterday)
-                  dateGroups.yesterday.push([taskId, info]);
-                else if (taskDate >= thisWeek)
-                  dateGroups.thisWeek.push([taskId, info]);
-                else dateGroups.older.push([taskId, info]);
+                const d = new Date(info.timestamp * 1000);
+                const bucket =
+                  d >= today
+                    ? "today"
+                    : d >= yesterday
+                      ? "yesterday"
+                      : d >= thisWeek
+                        ? "thisWeek"
+                        : "older";
+                groups[bucket].push([taskId, info]);
               });
-              const dateLabels = {
-                today: "Today",
-                yesterday: "Yesterday",
-                thisWeek: "This Week",
-                older: "Older",
-              };
-              ["today", "yesterday", "thisWeek", "older"].forEach((dg) => {
-                if (dateGroups[dg].length) {
-                  const header = document.createElement("div");
-                  header.className = "category-header bg-light text-dark";
-                  header.innerHTML = `<i class="bi bi-calendar-event me-2"></i>${dateLabels[dg]} (${dateGroups[dg].length})`;
-                  panel.appendChild(header);
-                  dateGroups[dg].forEach(([taskId, info]) =>
-                    panel.appendChild(createTaskCard(taskId, info)),
-                  );
-                }
-              });
+              [
+                ["today", "Today"],
+                ["yesterday", "Yesterday"],
+                ["thisWeek", "This Week"],
+                ["older", "Older"],
+              ].forEach(([key, label]) =>
+                appendGroup(
+                  "bg-light text-dark",
+                  "calendar-event",
+                  label,
+                  groups[key],
+                ),
+              );
             } else {
               filteredTasks.forEach(([taskId, info]) =>
                 panel.appendChild(createTaskCard(taskId, info)),
@@ -1095,38 +1072,47 @@
         .addEventListener("click", clearCompletedTasks);
       loadTasks();
 
-      function clearCompletedTasks() {
-        fetch("/tasks/clear-completed", { method: "POST" })
+      function postTaskAction(url, { body, onSuccess, errorMsg, toastType = "info" }) {
+        const options = { method: "POST" };
+        if (body !== undefined) {
+          options.headers = { "Content-Type": "application/json" };
+          options.body = JSON.stringify(body);
+        }
+        fetch(url, options)
           .then((response) =>
             response.json().then((data) => ({ ok: response.ok, data })),
           )
           .then(({ ok, data }) => {
             if (!ok || data.error) {
-              showToast(data.error || "Failed to clear completed tasks", "danger");
+              showToast(data.error || errorMsg, "danger");
             } else {
-              showToast(data.message || "Cleared completed tasks", "info");
+              showToast(onSuccess(data), toastType);
               loadTasks();
             }
           })
-          .catch(() => showToast("Failed to clear completed tasks", "danger"));
+          .catch(() => showToast(errorMsg, "danger"));
       }
 
+      function clearCompletedTasks() {
+        postTaskAction("/tasks/clear-completed", {
+          onSuccess: (data) => data.message || "Cleared completed tasks",
+          errorMsg: "Failed to clear completed tasks",
+        });
+      }
       function removeTask(taskId) {
-        fetch("/remove/" + encodeURIComponent(taskId), { method: "POST" })
-          .then((response) => response.json())
-          .then((data) => {
-            showToast(data.message || data.error, "info");
-            loadTasks();
-          });
+        postTaskAction("/remove/" + encodeURIComponent(taskId), {
+          onSuccess: (data) => data.message || "Task removed",
+          errorMsg: "Failed to remove task",
+        });
       }
       function cancelTask(taskId) {
-        fetch("/cancel/" + encodeURIComponent(taskId), { method: "POST" })
-          .then((response) => response.json())
-          .then(() => {
-            showToast("Task cancelled", "warning");
-            loadTasks();
-          });
+        postTaskAction("/cancel/" + encodeURIComponent(taskId), {
+          onSuccess: () => "Task cancelled",
+          errorMsg: "Failed to cancel task",
+          toastType: "warning",
+        });
       }
+
       let pendingPasswordTaskId = null;
       const passwordModalEl = document.getElementById("passwordModal");
       const retryPasswordInput = document.getElementById("retry-password-input");
@@ -1162,33 +1148,17 @@
       }
 
       function retryTask(taskId, password = null) {
-        const options = { method: "POST" };
-        if (password) {
-          options.headers = { "Content-Type": "application/json" };
-          options.body = JSON.stringify({ password });
-        }
-        fetch("/retry/" + encodeURIComponent(taskId), options)
-          .then((response) =>
-            response.json().then((data) => ({ ok: response.ok, data })),
-          )
-          .then(({ ok, data }) => {
-            if (!ok || data.error) {
-              showToast(data.error || "Failed to retry task", "danger");
-            } else {
-              showToast("Task retrying", "info");
-              loadTasks();
-            }
-          })
-          .catch(() => showToast("Failed to retry task", "danger"));
+        postTaskAction("/retry/" + encodeURIComponent(taskId), {
+          body: password ? { password } : undefined,
+          onSuccess: () => "Task retrying",
+          errorMsg: "Failed to retry task",
+        });
       }
       function pauseTask(taskId) {
-        fetch("/pause/" + encodeURIComponent(taskId), { method: "POST" })
-          .then((response) => response.json())
-          .then((data) => {
-            showToast(`Task ${data.paused ? "paused" : "resumed"}`, "info");
-            loadTasks();
-          })
-          .catch(() => showToast("Failed to toggle pause state", "danger"));
+        postTaskAction("/pause/" + encodeURIComponent(taskId), {
+          onSuccess: (data) => `Task ${data.paused ? "paused" : "resumed"}`,
+          errorMsg: "Failed to toggle pause state",
+        });
       }
       function deleteTask(taskId) {
         if (
@@ -1196,12 +1166,10 @@
             "Are you sure you want to delete this task's files from disk?",
           )
         ) {
-          fetch("/delete/" + encodeURIComponent(taskId), { method: "POST" })
-            .then((response) => response.json())
-            .then((data) => {
-              showToast(data.message || data.error, "info");
-              loadTasks();
-            });
+          postTaskAction("/delete/" + encodeURIComponent(taskId), {
+            onSuccess: (data) => data.message || "Task deleted",
+            errorMsg: "Failed to delete task files",
+          });
         }
       }
     </script>

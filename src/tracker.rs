@@ -32,7 +32,6 @@ struct TrackerDiskPayload {
 /// let tmp = std::env::temp_dir().join("gofile_doc_tracker");
 /// let mut tracker = DownloadTracker::with_config_dir(
 ///     &tmp,
-///     &tmp,
 ///     "abc123",
 ///     Some("⭐NEW FILES in |NEW FILES in |⭐"),
 /// ).unwrap();
@@ -43,7 +42,6 @@ struct TrackerDiskPayload {
 /// ```
 #[derive(Debug, Clone)]
 pub struct DownloadTracker {
-    base_dir: PathBuf,
     content_id: String,
     tracking_file: PathBuf,
     normalizer: FolderNormalizer,
@@ -75,7 +73,7 @@ impl DownloadTracker {
             fallback
         };
 
-        Self::with_config_dir(base_dir, &config_dir, content_id, folder_pattern)
+        Self::with_config_dir(&config_dir, content_id, folder_pattern)
     }
 
     /// Creates or loads a tracker using an explicit `config_dir`.
@@ -84,7 +82,6 @@ impl DownloadTracker {
     ///
     /// Returns [`GoFileError::Io`] if `config_dir` cannot be created.
     pub fn with_config_dir(
-        base_dir: &Path,
         config_dir: &Path,
         content_id: &str,
         folder_pattern: Option<&str>,
@@ -93,7 +90,6 @@ impl DownloadTracker {
         let safe_id = sanitize_filename(content_id);
         let tracking_file = config_dir.join(format!(".gofile_tracker_{safe_id}.json"));
         let mut tracker = Self {
-            base_dir: base_dir.to_path_buf(),
             content_id: content_id.to_string(),
             tracking_file,
             normalizer: FolderNormalizer::new(folder_pattern),
@@ -101,18 +97,6 @@ impl DownloadTracker {
         };
         tracker.load_tracking_data();
         Ok(tracker)
-    }
-
-    /// Base download directory associated with this tracker.
-    #[must_use]
-    pub fn base_dir(&self) -> &Path {
-        &self.base_dir
-    }
-
-    /// Path to the backing `.gofile_tracker_{id}.json` file.
-    #[must_use]
-    pub fn tracking_file(&self) -> &Path {
-        &self.tracking_file
     }
 
     /// Number of tracked completed files.
@@ -127,8 +111,7 @@ impl DownloadTracker {
         self.downloaded_files.is_empty()
     }
 
-    /// Loads previously persisted file keys if the tracking file exists and is valid JSON.
-    pub fn load_tracking_data(&mut self) {
+    fn load_tracking_data(&mut self) {
         let Ok(raw) = fs::read_to_string(&self.tracking_file) else {
             return;
         };
@@ -137,12 +120,7 @@ impl DownloadTracker {
         }
     }
 
-    /// Atomically persists the current `downloaded_files` set to disk.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`GoFileError`] if serialization or atomic file replacement fails.
-    pub fn save_tracking_data(&self) -> Result<(), GoFileError> {
+    fn save_tracking_data(&self) -> Result<(), GoFileError> {
         if let Some(parent) = self.tracking_file.parent() {
             fs::create_dir_all(parent)?;
         }

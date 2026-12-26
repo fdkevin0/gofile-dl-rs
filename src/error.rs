@@ -42,8 +42,6 @@ pub enum GoFileError {
         /// Remote download URL.
         url: String,
     },
-    /// Invalid bandwidth limit or throttling parameter.
-    Throttle(String),
     /// All configured retry attempts failed for an operation.
     RetryExhausted {
         /// Number of attempts executed before giving up.
@@ -82,7 +80,6 @@ impl fmt::Display for GoFileError {
                 filename,
                 url,
             } => write!(f, "{message}: {filename} ({url})"),
-            Self::Throttle(msg) => write!(f, "Throttle configuration error: {msg}"),
             Self::RetryExhausted {
                 attempts,
                 target,

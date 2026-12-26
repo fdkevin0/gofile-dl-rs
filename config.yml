@@ -13,6 +13,3 @@ default_throttle: null # Default throttle in KB/s (null for unlimited)
 
 # Task retention
 task_expiry: 604800 # Seconds after which terminal tasks are auto-removed (7 days; 0 = never)
-
-# Logging
-log_level: "INFO"

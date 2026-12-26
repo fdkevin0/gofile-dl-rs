@@ -332,3 +332,90 @@ fn test_bugfix_failed_download_not_marked_complete_in_incremental_tracker() {
     assert_eq!(summary2.files_downloaded, 1);
     assert_eq!(summary2.files_failed, 0);
 }
+
+#[test]
+fn test_nested_subfolders_empty_and_linkless_children() {
+    let tmp = tempdir().unwrap();
+    let mock = MockTransport::default();
+    mock.gets.lock().unwrap().extend([
+        Ok(
+            r#"{"status":"ok","data":{"type":"folder","name":"Root","children":{
+                "sub_a":{"type":"folder","name":"EmptySub"},
+                "sub_b":{"type":"folder","name":"FilesSub"}
+            }}}"#
+                .to_string(),
+        ),
+        Ok(
+            r#"{"status":"ok","data":{"type":"folder","name":"EmptySub","children":{}}}"#
+                .to_string(),
+        ),
+        Ok(
+            r#"{"status":"ok","data":{"type":"folder","name":"FilesSub","children":{
+                "f_nolink":{"type":"file","name":"nolink.bin"},
+                "f_ok":{"type":"file","name":"nested.bin","link":"https://store/nested"}
+            }}}"#
+                .to_string(),
+        ),
+    ]);
+    mock.streams.lock().unwrap().push_back(Ok(ScriptedStream {
+        status: 200,
+        content_length: Some(3),
+        body: b"TWO".to_vec(),
+    }));
+
+    let mut client =
+        GoFileClient::new(mock, Some("tok".to_string()), WebsiteTokenConfig::default());
+    let opts = DownloadOptions::new(tmp.path());
+    let summary = execute_download(&mut client, "root1234", &opts, &NoopHooks).unwrap();
+    assert_eq!(summary.files_downloaded, 1);
+    assert_eq!(summary.files_failed, 1);
+    assert!(tmp.path().join("Root/EmptySub").is_dir());
+    assert_eq!(
+        std::fs::read(tmp.path().join("Root/FilesSub/nested.bin")).unwrap(),
+        b"TWO"
+    );
+}
+
+#[test]
+fn test_embedded_json_scanner_referer_retry_and_root_file_errors() {
+    use gofile_dl::transport::extract_embedded_content_json;
+
+    // `var content = {...}`, invalid first match skipped, and `};` inside JSON string preserved.
+    let html_var = r#"<script>contentData = {not valid}; var  content = {"type":"file","name":"a};b.zip","link":"https://s/1"};</script>"#;
+    let parsed = extract_embedded_content_json(html_var).unwrap();
+    assert_eq!(parsed.name, "a};b.zip");
+
+    // `retry_api_with_page_referer` success path, `error-notFound`, `error-rateLimit` exhaustion,
+    // and linkless root file error propagation in `download_tracked_file`.
+    let mock = MockTransport::default();
+    mock.gets.lock().unwrap().extend([
+        // Web fallback succeeds on referer-retried API call -> returns linkless root file.
+        Ok(r#"{"status":"error-notPremium"}"#.to_string()),
+        Ok(r#"{"status":"error-notPremium"}"#.to_string()),
+        Ok("<html></html>".to_string()),
+        Ok(r#"{"status":"ok","data":{"type":"file","name":"nolink.bin"}}"#.to_string()),
+        // error-notFound
+        Ok(r#"{"status":"error-notFound"}"#.to_string()),
+        // error-rateLimit exhausted across all 4 attempts
+        Ok(r#"{"status":"error-rateLimit"}"#.to_string()),
+        Ok(r#"{"status":"error-rateLimit"}"#.to_string()),
+        Ok(r#"{"status":"error-rateLimit"}"#.to_string()),
+        Ok(r#"{"status":"error-rateLimit"}"#.to_string()),
+    ]);
+
+    let tmp = tempdir().unwrap();
+    let mut client = GoFileClient::new(mock, None, WebsiteTokenConfig::default());
+    let opts = DownloadOptions::new(tmp.path());
+    assert!(matches!(
+        execute_download(&mut client, "webok1", &opts, &NoopHooks),
+        Err(GoFileError::Download { .. })
+    ));
+    assert!(matches!(
+        client.fetch_contents("missing1", None),
+        Err(GoFileError::ContentNotFound(_))
+    ));
+    assert!(matches!(
+        client.fetch_contents("rl1", None),
+        Err(GoFileError::RateLimited(_))
+    ));
+}

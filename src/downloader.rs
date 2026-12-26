@@ -144,9 +144,9 @@ pub fn execute_download<T: HttpTransport>(
     let mut tracker = if options.incremental {
         let pat = Some(options.folder_pattern.as_str());
         Some(if let Some(cfg_dir) = &options.config_dir {
-            DownloadTracker::with_config_dir(&options.output_dir, cfg_dir, &content_id, pat)?
+            DownloadTracker::with_config_dir(cfg_dir, content_id, pat)?
         } else {
-            DownloadTracker::new(&options.output_dir, &content_id, pat)?
+            DownloadTracker::new(&options.output_dir, content_id, pat)?
         })
     } else {
         None
@@ -155,7 +155,7 @@ pub fn execute_download<T: HttpTransport>(
     let mut summary = DownloadSummary::default();
     execute_node(
         client,
-        &content_id,
+        content_id,
         &options.output_dir,
         options,
         hooks,
@@ -234,7 +234,7 @@ fn execute_node<T: HttpTransport>(
                     summary,
                 )?;
             } else {
-                process_child_file(
+                download_tracked_file(
                     client,
                     child_id,
                     &child.name,
@@ -244,6 +244,7 @@ fn execute_node<T: HttpTransport>(
                     hooks,
                     tracker.as_deref_mut(),
                     summary,
+                    false,
                 )?;
             }
             let pct = (((idx + 1) * 100) / total).min(100) as u8;
@@ -251,88 +252,88 @@ fn execute_node<T: HttpTransport>(
         }
         hooks.on_overall_progress(100, &node.name);
     } else {
-        let file_path = safe_child_path(parent_dir, &node.name, options.strip_emojis, content_id)?;
-        let display_name = file_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&node.name)
-            .to_string();
+        let file_path = download_tracked_file(
+            client,
+            content_id,
+            &node.name,
+            node.link.as_deref(),
+            parent_dir,
+            options,
+            hooks,
+            tracker,
+            summary,
+            is_root,
+        )?;
         if is_root {
-            hooks.on_name(&display_name);
+            let display_name = file_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&node.name)
+                .to_string();
             summary.root_name = display_name;
-            summary.root_path.clone_from(&file_path);
+            summary.root_path = file_path;
         }
-        if let Some(ref trk) = tracker {
-            if trk.is_downloaded(content_id, &node.name) {
-                hooks.on_file_progress(&file_path, 100, None, None);
-                hooks.on_overall_progress(100, &node.name);
-                summary.files_skipped += 1;
-                return Ok(());
-            }
-        }
-        let link = node
-            .link
-            .as_deref()
-            .filter(|l| !l.is_empty())
-            .ok_or_else(|| GoFileError::Download {
-                message: "Missing download link".to_string(),
-                filename: node.name.clone(),
-                url: content_id.to_string(),
-            })?;
-        hooks.on_file_progress(&file_path, 0, None, None);
-        download_file(client, link, &file_path, options, hooks)?;
-        if let Some(trk) = tracker {
-            trk.mark_downloaded(content_id, &node.name)?;
-        }
-        hooks.on_file_progress(&file_path, 100, None, None);
         hooks.on_overall_progress(100, &node.name);
-        summary.files_downloaded += 1;
     }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn process_child_file<T: HttpTransport>(
+fn download_tracked_file<T: HttpTransport>(
     client: &mut GoFileClient<T>,
-    child_id: &str,
+    file_id: &str,
     raw_name: &str,
     link_opt: Option<&str>,
-    folder_path: &Path,
+    parent_dir: &Path,
     options: &DownloadOptions,
     hooks: &dyn ProgressHooks,
     tracker: Option<&mut DownloadTracker>,
     summary: &mut DownloadSummary,
-) -> Result<(), GoFileError> {
-    let file_path = safe_child_path(folder_path, raw_name, options.strip_emojis, child_id)?;
+    is_root: bool,
+) -> Result<PathBuf, GoFileError> {
+    let file_path = safe_child_path(parent_dir, raw_name, options.strip_emojis, file_id)?;
+    if is_root {
+        let display_name = file_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(raw_name);
+        hooks.on_name(display_name);
+    }
     if let Some(ref trk) = tracker {
-        if trk.is_downloaded(child_id, raw_name) {
+        if trk.is_downloaded(file_id, raw_name) {
             hooks.on_file_progress(&file_path, 100, None, None);
             summary.files_skipped += 1;
-            return Ok(());
+            return Ok(file_path);
         }
     }
 
     let Some(link) = link_opt.filter(|l| !l.is_empty()) else {
+        if is_root {
+            return Err(GoFileError::Download {
+                message: "Missing download link".to_string(),
+                filename: raw_name.to_string(),
+                url: file_id.to_string(),
+            });
+        }
         summary.files_failed += 1;
         hooks.on_file_progress(&file_path, -2, None, None);
-        return Ok(());
+        return Ok(file_path);
     };
 
     hooks.on_file_progress(&file_path, 0, None, None);
-    // Fix Bug #3: Only mark downloaded in `DownloadTracker` when `download_file` succeeds!
+    // Only mark downloaded in `DownloadTracker` when `download_file` succeeds.
     match download_file(client, link, &file_path, options, hooks) {
         Ok(()) => {
             if let Some(trk) = tracker {
-                trk.mark_downloaded(child_id, raw_name)?;
+                trk.mark_downloaded(file_id, raw_name)?;
             }
-            hooks.on_file_progress(&file_path, 100, None, None);
             summary.files_downloaded += 1;
-            Ok(())
+            Ok(file_path)
         }
-        Err(GoFileError::Cancelled) => Err(GoFileError::Cancelled),
+        Err(err) if is_root || matches!(err, GoFileError::Cancelled) => Err(err),
         Err(_) => {
             summary.files_failed += 1;
-            Ok(())
+            Ok(file_path)
         }
     }
 }

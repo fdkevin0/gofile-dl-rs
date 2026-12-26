@@ -14,7 +14,6 @@ use crate::client::{GoFileClient, ReqwestTransport};
 use crate::config::AppConfig;
 use crate::downloader::{execute_download, DownloadOptions, ProgressHooks};
 use crate::error::GoFileError;
-use crate::sanitize::DEFAULT_FOLDER_PATTERNS;
 use crate::token::WebsiteTokenConfig;
 use crate::transfer::remove_path_and_part;
 use serde::{Deserialize, Serialize};
@@ -43,66 +42,11 @@ struct PersistedTask {
     snapshot: TaskSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     out_path: Option<PathBuf>,
-    request: PersistedTaskRequest,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct PersistedTaskRequest {
-    url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    directory: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    throttle_kbps: Option<u64>,
-    #[serde(default = "default_persisted_retries")]
-    retries: u32,
-    #[serde(default)]
-    strip_emojis: bool,
-    #[serde(default)]
-    incremental: bool,
-    #[serde(default = "default_persisted_folder_pattern")]
-    folder_pattern: String,
+    request: StartTaskRequest,
 }
 
 const fn default_store_version() -> u32 {
     TASK_STORE_VERSION
-}
-
-const fn default_persisted_retries() -> u32 {
-    3
-}
-
-fn default_persisted_folder_pattern() -> String {
-    DEFAULT_FOLDER_PATTERNS.to_string()
-}
-
-impl From<&StartTaskRequest> for PersistedTaskRequest {
-    fn from(req: &StartTaskRequest) -> Self {
-        Self {
-            url: req.url.clone(),
-            directory: req.directory.clone(),
-            throttle_kbps: req.throttle_kbps,
-            retries: req.retries,
-            strip_emojis: req.strip_emojis,
-            incremental: req.incremental,
-            folder_pattern: req.folder_pattern.clone(),
-        }
-    }
-}
-
-impl PersistedTaskRequest {
-    fn into_start_request(self) -> StartTaskRequest {
-        StartTaskRequest {
-            url: self.url,
-            directory: self.directory,
-            password: None,
-            throttle_kbps: self.throttle_kbps,
-            retries: self.retries.min(10),
-            strip_emojis: self.strip_emojis,
-            incremental: self.incremental,
-            folder_pattern: self.folder_pattern,
-            premium_token: None,
-        }
-    }
 }
 
 struct ManagedTask {
@@ -159,6 +103,40 @@ fn now_epoch_secs() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64())
+}
+
+fn wait_completion(completion: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
+    let Ok(done_guard) = completion.0.lock() else {
+        return false;
+    };
+    completion
+        .1
+        .wait_timeout_while(done_guard, timeout, |done| !*done)
+        .is_ok_and(|(guard, _)| *guard)
+}
+
+fn running_snapshot(
+    url: String,
+    name: String,
+    out_base: &Path,
+    out_path: Option<PathBuf>,
+) -> TaskSnapshot {
+    TaskSnapshot {
+        progress: 0,
+        overall_progress: 0,
+        current_folder: "N/A".to_string(),
+        download_speed: 0.0,
+        status: "running".to_string(),
+        error_message: String::new(),
+        url,
+        directory: Some(out_base.to_string_lossy().into_owned()),
+        name,
+        timestamp: now_epoch_secs(),
+        files: Vec::new(),
+        paused: false,
+        password_required: false,
+        out_path,
+    }
 }
 
 /// Pluggable task execution callback (allows offline deterministic worker tests).
@@ -245,22 +223,7 @@ impl TaskManager {
         let completion = Arc::new((Mutex::new(false), Condvar::new()));
         let out_base = resolve_confined_output_dir(&self.config.base_dir, req.directory.as_deref())
             .unwrap_or_else(|_| self.config.base_dir.clone());
-        let snapshot = TaskSnapshot {
-            progress: 0,
-            overall_progress: 0,
-            current_folder: "N/A".to_string(),
-            download_speed: 0.0,
-            status: "running".to_string(),
-            error_message: String::new(),
-            url: req.url.clone(),
-            directory: Some(out_base.to_string_lossy().into_owned()),
-            name: initial_name,
-            timestamp: now_epoch_secs(),
-            files: Vec::new(),
-            paused: false,
-            password_required: false,
-            out_path: None,
-        };
+        let snapshot = running_snapshot(req.url.clone(), initial_name, &out_base, None);
 
         if let Ok(mut map) = self.inner.write() {
             map.insert(
@@ -289,13 +252,6 @@ impl TaskManager {
         });
 
         task_id
-    }
-
-    /// Restarts a terminal (`completed`, `error`, or `cancelled`) task in place using its
-    /// original [`StartTaskRequest`] parameters.
-    #[must_use]
-    pub fn retry_task(&self, task_id: &str) -> RetryTaskStatus {
-        self.retry_task_with_password(task_id, None)
     }
 
     /// Restarts a terminal (`completed`, `error`, or `cancelled`) task in place, optionally
@@ -335,17 +291,12 @@ impl TaskManager {
             entry.cancelled = Arc::clone(&cancelled);
             entry.paused = Arc::clone(&paused);
             entry.completion = Arc::clone(&completion);
-            entry.snapshot.progress = 0;
-            entry.snapshot.overall_progress = 0;
-            entry.snapshot.current_folder = "N/A".to_string();
-            entry.snapshot.download_speed = 0.0;
-            entry.snapshot.status = "running".to_string();
-            entry.snapshot.error_message.clear();
-            entry.snapshot.directory = Some(out_base.to_string_lossy().into_owned());
-            entry.snapshot.timestamp = now_epoch_secs();
-            entry.snapshot.files.clear();
-            entry.snapshot.paused = false;
-            entry.snapshot.password_required = false;
+            entry.snapshot = running_snapshot(
+                req.url.clone(),
+                entry.snapshot.name.clone(),
+                &out_base,
+                entry.snapshot.out_path.clone(),
+            );
 
             WorkerLaunch {
                 task_id: task_id.to_string(),
@@ -378,13 +329,7 @@ impl TaskManager {
             };
             Arc::clone(&entry.completion)
         };
-        let Ok(done_guard) = completion.0.lock() else {
-            return false;
-        };
-        completion
-            .1
-            .wait_timeout_while(done_guard, timeout, |done| !*done)
-            .is_ok_and(|(guard, _)| *guard)
+        wait_completion(&completion, timeout)
     }
 
     fn spawn_worker(&self, launch: WorkerLaunch) {
@@ -397,11 +342,7 @@ impl TaskManager {
         std::thread::spawn(move || {
             let _guard = CompletionGuard(launch.completion);
             if let Some(prev) = launch.prev_completion {
-                if let Ok(done_guard) = prev.0.lock() {
-                    let _ = prev
-                        .1
-                        .wait_timeout_while(done_guard, Duration::from_secs(5), |done| !*done);
-                }
+                let _ = wait_completion(&prev, Duration::from_secs(5));
             }
             let result = if launch.cancelled.load(Ordering::Relaxed) {
                 Err(GoFileError::Cancelled)
@@ -556,11 +497,7 @@ impl TaskManager {
         };
         self.persist_tasks();
 
-        if let Ok(done_guard) = completion.0.lock() {
-            let _ = completion
-                .1
-                .wait_timeout_while(done_guard, Duration::from_secs(5), |done| !*done);
-        }
+        let _ = wait_completion(&completion, Duration::from_secs(5));
 
         let Some(path) =
             out_path.and_then(|p| confine_deletable_out_path(&self.config.base_dir, &p))
@@ -658,18 +595,18 @@ fn load_persisted_tasks(path: &Path, config: &AppConfig) -> (HashMap<String, Man
         {
             snapshot.password_required = true;
         }
+        let mut request = persisted.request;
+        request.retries = request.retries.min(10);
         if snapshot.directory.is_none() {
-            let out_base = resolve_confined_output_dir(
-                &config.base_dir,
-                persisted.request.directory.as_deref(),
-            )
-            .unwrap_or_else(|_| config.base_dir.clone());
+            let out_base =
+                resolve_confined_output_dir(&config.base_dir, request.directory.as_deref())
+                    .unwrap_or_else(|_| config.base_dir.clone());
             snapshot.directory = Some(out_base.to_string_lossy().into_owned());
         }
         out.insert(
             task_id,
             ManagedTask {
-                request: persisted.request.into_start_request(),
+                request,
                 snapshot,
                 attempt: 0,
                 cancelled: Arc::new(AtomicBool::new(false)),
@@ -704,7 +641,7 @@ fn persist_tasks_to_disk(
                     PersistedTask {
                         snapshot: task.snapshot.clone(),
                         out_path: task.snapshot.out_path.clone(),
-                        request: PersistedTaskRequest::from(&task.request),
+                        request: task.request.clone(),
                     },
                 )
             })

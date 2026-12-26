@@ -20,18 +20,17 @@ name = "gofile-dl"
 path = "src/main.rs"
 
 [dependencies]
-axum = { version = "0.8", features = ["multipart"] }
+axum = { version = "0.8", default-features = false, features = ["form", "http1", "json", "multipart", "query", "tokio"] }
 base64 = "0.22"
 clap = { version = "4.5", features = ["derive", "env"] }
 dotenvy = "0.15"
 hmac = "0.12"
-regex = "1.11"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "cookies", "json", "rustls-tls", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "cookies", "rustls-tls", "socks"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
 sha2 = "0.10"
-tokio = { version = "1.42", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.42", features = ["macros", "net", "rt-multi-thread", "signal"] }
 uuid = { version = "1.11", features = ["v4"] }
 
 [dev-dependencies]

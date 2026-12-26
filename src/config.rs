@@ -12,53 +12,34 @@ use uuid::Uuid;
 
 /// HTTP Basic Authentication configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct AuthConfig {
     /// Whether HTTP Basic Authentication is enforced on protected routes.
-    #[serde(default)]
     pub enabled: bool,
     /// Required Basic Auth username when `enabled` is `true`.
-    #[serde(default = "default_auth_username")]
     pub username: String,
     /// Required Basic Auth password when `enabled` is `true`.
-    #[serde(default = "default_auth_password")]
     pub password: String,
-}
-
-fn default_auth_username() -> String {
-    "admin".to_string()
-}
-
-fn default_auth_password() -> String {
-    "change-me-in-production".to_string()
 }
 
 impl Default for AuthConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            username: default_auth_username(),
-            password: default_auth_password(),
+            username: "admin".to_string(),
+            password: "change-me-in-production".to_string(),
         }
     }
 }
 
 /// Cross-Site Request Forgery (CSRF) token configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct CsrfConfig {
     /// Whether mutating HTTP endpoints validate `X-CSRFToken` / `csrf_token`.
-    #[serde(default = "default_csrf_enabled")]
     pub enabled: bool,
     /// Token lifetime in seconds (default: `3600`).
-    #[serde(default = "default_csrf_time_limit")]
     pub time_limit: u64,
-}
-
-const fn default_csrf_enabled() -> bool {
-    true
-}
-
-const fn default_csrf_time_limit() -> u64 {
-    3600
 }
 
 impl Default for CsrfConfig {
@@ -89,96 +70,48 @@ impl Default for CsrfConfig {
 /// assert_eq!(cfg.task_expiry, 3600);
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     /// TCP port for the web interface (default: `2355`).
-    #[serde(default = "default_port")]
     pub port: u16,
     /// Bind address for the web interface (default: `"0.0.0.0"`).
-    #[serde(default = "default_host")]
     pub host: String,
     /// Root download directory used by `/browse`, `/health`, and default downloads.
-    #[serde(default = "default_base_dir")]
     pub base_dir: PathBuf,
     /// Optional persistent state directory (`CONFIG_DIR`) for `tasks.json` and trackers.
-    #[serde(default)]
     pub config_dir: Option<PathBuf>,
     /// Secret key used to sign stateless CSRF tokens.
-    #[serde(default = "default_secret_key")]
     pub secret_key: String,
     /// Default retry count for failed file transfers (`0..=10`).
-    #[serde(default = "default_retries")]
     pub default_retries: u32,
     /// Delay in seconds between transfer retry attempts.
-    #[serde(default = "default_retry_delay")]
     pub retry_delay: u64,
     /// Default bandwidth limit in KB/s (`None` for unlimited).
-    #[serde(default)]
     pub default_throttle: Option<u64>,
     /// Seconds after which terminal (`completed`/`error`/`cancelled`) tasks are pruned (`0` = never).
-    #[serde(default = "default_task_expiry")]
     pub task_expiry: u64,
-    /// Logging verbosity (`INFO`, `DEBUG`, `WARN`, `ERROR`).
-    #[serde(default = "default_log_level")]
-    pub log_level: String,
     /// Optional GoFile premium account token.
-    #[serde(default)]
     pub premium_token: Option<String>,
     /// Optional HTTP/SOCKS5 proxy URL (`GOFILE_PROXY`).
-    #[serde(default)]
     pub proxy: Option<String>,
     /// Basic authentication settings.
-    #[serde(default)]
     pub auth: AuthConfig,
     /// CSRF protection settings.
-    #[serde(default)]
     pub csrf: CsrfConfig,
-}
-
-const fn default_port() -> u16 {
-    2355
-}
-
-fn default_host() -> String {
-    "0.0.0.0".to_string()
-}
-
-fn default_base_dir() -> PathBuf {
-    PathBuf::from("./output")
-}
-
-fn default_secret_key() -> String {
-    Uuid::new_v4().simple().to_string()
-}
-
-const fn default_retries() -> u32 {
-    3
-}
-
-const fn default_retry_delay() -> u64 {
-    5
-}
-
-const fn default_task_expiry() -> u64 {
-    604_800
-}
-
-fn default_log_level() -> String {
-    "INFO".to_string()
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            port: default_port(),
-            host: default_host(),
-            base_dir: default_base_dir(),
+            port: 2355,
+            host: "0.0.0.0".to_string(),
+            base_dir: PathBuf::from("./output"),
             config_dir: None,
-            secret_key: default_secret_key(),
-            default_retries: default_retries(),
-            retry_delay: default_retry_delay(),
+            secret_key: Uuid::new_v4().simple().to_string(),
+            default_retries: 3,
+            retry_delay: 5,
             default_throttle: None,
-            task_expiry: default_task_expiry(),
-            log_level: default_log_level(),
+            task_expiry: 604_800,
             premium_token: None,
             proxy: None,
             auth: AuthConfig::default(),
@@ -290,11 +223,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn yaml_empty_config_dir_normalizes_to_none() {
+    fn yaml_empty_config_dir_normalizes_to_none_and_invalid_yaml_errors() {
         let tmp = tempfile::tempdir().unwrap();
         let yaml_empty = tmp.path().join("empty_cfg.yml");
         fs::write(&yaml_empty, "config_dir: \"   \"\n").unwrap();
         let parsed = AppConfig::load_yaml_or_default(Some(&yaml_empty)).unwrap();
         assert_eq!(parsed.config_dir, None);
+
+        let bad_yaml = tmp.path().join("broken.yml");
+        fs::write(&bad_yaml, "port: [unclosed\n").unwrap();
+        assert!(matches!(
+            AppConfig::load_yaml_or_default(Some(&bad_yaml)),
+            Err(GoFileError::Config(_))
+        ));
     }
 }

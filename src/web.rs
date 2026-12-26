@@ -10,16 +10,16 @@
 use crate::config::AppConfig;
 use crate::sanitize::DEFAULT_FOLDER_PATTERNS;
 use crate::security::{
-    build_health_response, generate_csrf_token, parse_urlencoded_fields, render_index_html,
-    verify_basic_auth, verify_csrf_token,
+    build_health_response, generate_csrf_token, render_index_html, verify_basic_auth,
+    verify_csrf_token,
 };
 use crate::tasks::{
     browse_confined_directory, resolve_confined_output_dir, RetryTaskStatus, StartTaskRequest,
     TaskManager,
 };
-use crate::token::parse_content_id_slice;
+use crate::token::parse_content_id;
 use axum::body::Bytes;
-use axum::extract::{FromRequest, Multipart, Path as AxumPath, Query, Request, State};
+use axum::extract::{Form, FromRequest, Multipart, Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -206,11 +206,8 @@ async fn handle_start(
     let urls: Vec<&str> = fields
         .get("url")
         .into_iter()
-        .flat_map(|s| s.lines())
-        .map(str::trim)
-        .filter(|line| {
-            !line.is_empty() && seen.insert(parse_content_id_slice(line).unwrap_or(line))
-        })
+        .flat_map(|s| s.split_whitespace())
+        .filter(|item| seen.insert(parse_content_id(item).unwrap_or(item)))
         .collect();
     if urls.is_empty() {
         return (
@@ -253,28 +250,39 @@ async fn handle_start(
         .into_response()
 }
 
+fn content_type_lower(headers: &HeaderMap) -> String {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
 async fn decode_form_fields(
     state: &WebAppState,
     headers: &HeaderMap,
     req: Request,
 ) -> Result<HashMap<String, String>, &'static str> {
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
+    let content_type = content_type_lower(headers);
     if content_type.starts_with("multipart/form-data") {
         let mp = Multipart::from_request(req, state)
             .await
             .map_err(|_| "Malformed multipart form")?;
-        Ok(parse_multipart_fields(mp).await)
-    } else {
-        let bytes = Bytes::from_request(req, state)
-            .await
-            .map_err(|_| "Malformed request body")?;
-        Ok(parse_urlencoded_fields(&bytes))
+        return Ok(parse_multipart_fields(mp).await);
     }
+    if content_type.starts_with("application/x-www-form-urlencoded") {
+        let Form(fields) = Form::<HashMap<String, String>>::from_request(req, state)
+            .await
+            .map_err(|_| "Malformed form body")?;
+        return Ok(fields);
+    }
+    let bytes = Bytes::from_request(req, state)
+        .await
+        .map_err(|_| "Malformed request body")?;
+    if bytes.is_empty() {
+        return Ok(HashMap::new());
+    }
+    Err("Unsupported content type")
 }
 
 fn build_start_request(
@@ -376,13 +384,7 @@ async fn decode_optional_retry_password(
     headers: &HeaderMap,
     req: Request,
 ) -> Result<Option<String>, &'static str> {
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    if content_type.starts_with("application/json") {
+    if content_type_lower(headers).starts_with("application/json") {
         let bytes = Bytes::from_request(req, state)
             .await
             .map_err(|_| "Malformed JSON body")?;

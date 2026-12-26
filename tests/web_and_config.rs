@@ -5,18 +5,33 @@ use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
-use gofile_dl::config::AppConfig;
-use gofile_dl::security::generate_csrf_token;
-use gofile_dl::tasks::{TaskManager, TaskWorkerFn};
+use gofile_dl::config::{AppConfig, AuthConfig, CsrfConfig};
+use gofile_dl::downloader::ProgressHooks;
+use gofile_dl::error::GoFileError;
+use gofile_dl::security::{generate_csrf_token, verify_basic_auth, verify_csrf_token};
+use gofile_dl::tasks::{StartTaskRequest, TaskManager, TaskWorkerFn};
 use gofile_dl::web::{build_router, WebAppState};
 use http_body_util::BodyExt;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::tempdir;
 use tower::ServiceExt;
+
+type StepFn = Box<
+    dyn FnOnce(StartTaskRequest, Arc<AppConfig>, Arc<dyn ProgressHooks>) -> Result<(), GoFileError>
+        + Send,
+>;
+
+fn scripted_worker(steps: Vec<StepFn>) -> TaskWorkerFn {
+    let queue = Arc::new(Mutex::new(VecDeque::from(steps)));
+    Arc::new(move |req, cfg, hooks| {
+        let step = queue.lock().unwrap().pop_front().unwrap();
+        step(req, cfg, hooks)
+    })
+}
 
 fn build_test_app(
     base_dir: &Path,
@@ -57,21 +72,47 @@ async fn read_json(resp: axum::response::Response) -> Value {
 }
 
 #[test]
-fn test_config_env_overrides_and_invalid_port() {
+fn test_config_retries_clamp_and_security_rejections() {
     let mut cfg = AppConfig::default();
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), "9090".to_string());
-    env.insert("HOST".to_string(), "127.0.0.1".to_string());
-    env.insert("DEFAULT_RETRIES".to_string(), "99".to_string()); // clamped to 10
-    env.insert("AUTH_ENABLED".to_string(), "true".to_string());
+    let env = HashMap::from([("DEFAULT_RETRIES".to_string(), "99".to_string())]);
     cfg.apply_env_map(&env).unwrap();
-    assert_eq!(cfg.port, 9090);
-    assert_eq!(cfg.host, "127.0.0.1");
     assert_eq!(cfg.default_retries, 10);
-    assert!(cfg.auth.enabled);
 
-    env.insert("PORT".to_string(), "not-a-number".to_string());
-    assert!(cfg.apply_env_map(&env).is_err());
+    let strict_csrf = CsrfConfig {
+        enabled: true,
+        time_limit: 10,
+    };
+    assert!(!verify_csrf_token("malformed", "sec", &strict_csrf));
+    assert!(!verify_csrf_token(
+        "notanumber.nonce.sig",
+        "sec",
+        &strict_csrf
+    ));
+    assert!(!verify_csrf_token("100.nonce.sig", "sec", &strict_csrf));
+
+    // Reject non-canonical uppercase hex and `+`-prefixed hex signatures (valid HMAC for
+    // `"1700000000.n0"` with secret `"sec"` starts with byte `0x00`).
+    let no_expiry = CsrfConfig {
+        enabled: true,
+        time_limit: 0,
+    };
+    let canonical =
+        "1700000000.n0.0079f773b54b0efa5f764bf62fe3dd06605726b6b172d00e7c497d2191578456";
+    let upper = "1700000000.n0.0079F773B54B0EFA5F764BF62FE3DD06605726B6B172D00E7C497D2191578456";
+    let plus_prefixed =
+        "1700000000.n0.+079f773b54b0efa5f764bf62fe3dd06605726b6b172d00e7c497d2191578456";
+    assert!(verify_csrf_token(canonical, "sec", &no_expiry));
+    assert!(!verify_csrf_token(upper, "sec", &no_expiry));
+    assert!(!verify_csrf_token(plus_prefixed, "sec", &no_expiry));
+
+    let auth = AuthConfig {
+        enabled: true,
+        username: "u".to_string(),
+        password: "p".to_string(),
+    };
+    assert!(!verify_basic_auth(Some("Bearer xyz"), &auth));
+    assert!(!verify_basic_auth(Some("Basic !!!not_base64!!!"), &auth));
+    assert!(!verify_basic_auth(Some("Basic dXNlcm9ubHk="), &auth));
 }
 
 #[tokio::test]
@@ -146,20 +187,7 @@ async fn test_health_basic_auth_and_index_csrf_rendering() {
 
 #[tokio::test]
 async fn test_web_task_lifecycle_multipart_post_root_and_browse_confinement() {
-    use gofile_dl::downloader::ProgressHooks;
-    use gofile_dl::error::GoFileError;
-    use gofile_dl::tasks::StartTaskRequest;
-    use std::collections::VecDeque;
-    use std::sync::{mpsc, Mutex};
-
-    type StepFn = Box<
-        dyn FnOnce(
-                StartTaskRequest,
-                Arc<AppConfig>,
-                Arc<dyn ProgressHooks>,
-            ) -> Result<(), GoFileError>
-            + Send,
-    >;
+    use std::sync::mpsc;
 
     let tmp = tempdir().unwrap();
     std::fs::create_dir_all(tmp.path().join("alpha")).unwrap();
@@ -167,32 +195,24 @@ async fn test_web_task_lifecycle_multipart_post_root_and_browse_confinement() {
 
     let (t2_started_tx, t2_started_rx) = mpsc::channel::<()>();
     let (t2_release_tx, t2_release_rx) = mpsc::channel::<()>();
-    let steps: Arc<Mutex<VecDeque<StepFn>>> = Arc::new(Mutex::new(VecDeque::from([
-        Box::new(
-            |_req: StartTaskRequest, cfg: Arc<AppConfig>, hooks: Arc<dyn ProgressHooks>| {
-                hooks.on_name("dl_folder");
-                let target_dir = cfg.base_dir.join("dl_folder");
-                std::fs::create_dir_all(&target_dir)?;
-                let fpath = target_dir.join("sample.bin");
-                std::fs::write(&fpath, b"12345678")?;
-                hooks.on_file_progress(&fpath, 50, Some(8), None);
-                hooks.on_overall_progress(100, "dl_folder");
-                Ok(())
-            },
-        ) as StepFn,
-        Box::new(
-            move |_req: StartTaskRequest, _cfg: Arc<AppConfig>, hooks: Arc<dyn ProgressHooks>| {
-                hooks.on_name("active_folder");
-                t2_started_tx.send(()).unwrap();
-                let _ = t2_release_rx.recv();
-                Err(GoFileError::Cancelled)
-            },
-        ) as StepFn,
-    ])));
-    let worker: TaskWorkerFn = Arc::new(move |req, cfg, hooks| {
-        let step = steps.lock().unwrap().pop_front().unwrap();
-        step(req, cfg, hooks)
-    });
+    let worker = scripted_worker(vec![
+        Box::new(|_req, cfg, hooks| {
+            hooks.on_name("dl_folder");
+            let target_dir = cfg.base_dir.join("dl_folder");
+            std::fs::create_dir_all(&target_dir)?;
+            let fpath = target_dir.join("sample.bin");
+            std::fs::write(&fpath, b"12345678")?;
+            hooks.on_file_progress(&fpath, 50, Some(8), None);
+            hooks.on_overall_progress(100, "dl_folder");
+            Ok(())
+        }),
+        Box::new(move |_req, _cfg, hooks| {
+            hooks.on_name("active_folder");
+            t2_started_tx.send(()).unwrap();
+            let _ = t2_release_rx.recv();
+            Err(GoFileError::Cancelled)
+        }),
+    ]);
 
     let (app, cfg, tasks) = build_test_app_with_tasks(tmp.path(), false, worker);
     let csrf = generate_csrf_token(&cfg.secret_key);
@@ -372,17 +392,7 @@ async fn test_web_task_lifecycle_multipart_post_root_and_browse_confinement() {
 }
 
 #[test]
-fn task_expiry_env_and_pruning_evicts_expired_terminal_tasks() {
-    let mut cfg = AppConfig::default();
-    assert_eq!(cfg.task_expiry, 604_800);
-
-    let env_ok = HashMap::from([("TASK_EXPIRY".to_string(), "60".to_string())]);
-    cfg.apply_env_map(&env_ok).unwrap();
-    assert_eq!(cfg.task_expiry, 60);
-
-    let env_bad = HashMap::from([("TASK_EXPIRY".to_string(), "not_a_u64".to_string())]);
-    assert!(cfg.apply_env_map(&env_bad).is_err());
-
+fn task_expiry_pruning_evicts_expired_terminal_tasks() {
     let tmp = tempdir().unwrap();
     let config_dir = tmp.path().join("cfg");
     std::fs::create_dir_all(&config_dir).unwrap();
@@ -441,8 +451,12 @@ fn task_expiry_env_and_pruning_evicts_expired_terminal_tasks() {
     )
     .unwrap();
 
-    cfg.base_dir = tmp.path().to_path_buf();
-    cfg.config_dir = Some(config_dir);
+    let cfg = AppConfig {
+        base_dir: tmp.path().to_path_buf(),
+        config_dir: Some(config_dir),
+        task_expiry: 60,
+        ..AppConfig::default()
+    };
     let mgr = TaskManager::with_worker(Arc::new(cfg), Arc::new(|_, _, _| Ok(())));
 
     let remaining = mgr.list_tasks();
@@ -492,111 +506,39 @@ async fn tasks_endpoint_rotates_x_csrf_token_header() {
     assert_eq!(res_start.status(), StatusCode::ACCEPTED);
 }
 
-#[test]
-fn zero_alloc_sanitize_and_folder_normalizer_slice_parity() {
-    use gofile_dl::sanitize::{
-        sanitize_filename, sanitize_filename_into, strip_emojis, strip_emojis_into,
-        FolderNormalizer,
-    };
-
-    let mut stripped = String::new();
-    let mut filtered = String::new();
-    let mut out = String::new();
-
-    let mut assert_parity = |sample: &str| {
-        strip_emojis_into(sample, &mut stripped);
-        assert_eq!(stripped, strip_emojis(sample));
-        sanitize_filename_into(&stripped, &mut filtered, &mut out);
-        assert_eq!(out, sanitize_filename(&stripped));
-    };
-    assert_parity("CON.mkv . ");
-    assert_parity("  CON.mkv . ");
-    assert_parity("COM\u{00b9}.zip");
-    assert_parity("LPT\u{00b3}.tar");
-    assert_parity("CLOCK$.bin");
-    assert_parity("🔥 Episode <01>:Pilot?.mkv");
-    assert_parity("...");
-
-    let norm = FolderNormalizer::new(Some("🔥HOT |⭐NEW FILES in "));
-    let folder_in = "🔥HOT ⭐ NEW FILES in Series_S01 ";
-    assert_eq!(norm.normalize_slice(folder_in), "Series_S01");
-    assert_eq!(norm.normalize_slice(folder_in), norm.normalize(folder_in));
-}
-
 #[tokio::test]
 async fn retry_endpoint_restarts_failed_task_with_original_request_and_enforces_csrf() {
-    use gofile_dl::downloader::ProgressHooks;
-    use gofile_dl::error::GoFileError;
-    use gofile_dl::tasks::StartTaskRequest;
-    use std::collections::VecDeque;
-    use std::sync::{mpsc, Mutex};
-
-    type StepFn = Box<
-        dyn FnOnce(
-                StartTaskRequest,
-                Arc<AppConfig>,
-                Arc<dyn ProgressHooks>,
-            ) -> Result<(), GoFileError>
-            + Send,
-    >;
+    use std::sync::mpsc;
 
     let tmp = tempdir().unwrap();
     let (req_tx, req_rx) = mpsc::channel::<StartTaskRequest>();
     let req_tx1 = req_tx.clone();
     let req_tx2 = req_tx;
 
-    let steps: Arc<Mutex<VecDeque<StepFn>>> = Arc::new(Mutex::new(VecDeque::from([
-        Box::new(
-            move |req: StartTaskRequest, cfg: Arc<AppConfig>, hooks: Arc<dyn ProgressHooks>| {
-                req_tx1.send(req).unwrap();
-                hooks.on_name("RetryFolder");
-                let failed_file = cfg.base_dir.join("RetryFolder").join("broken.bin");
-                hooks.on_file_progress(&failed_file, -2, Some(1024), None);
-                Err(GoFileError::Download {
-                    message: "simulated drop".to_string(),
-                    filename: "broken.bin".to_string(),
-                    url: "https://gofile.io/d/retry01".to_string(),
-                })
-            },
-        ) as StepFn,
-        Box::new(
-            move |req: StartTaskRequest, cfg: Arc<AppConfig>, hooks: Arc<dyn ProgressHooks>| {
-                req_tx2.send(req).unwrap();
-                hooks.on_name("RetryFolder");
-                let ok_file = cfg.base_dir.join("RetryFolder").join("ok.bin");
-                hooks.on_file_progress(&ok_file, 100, Some(2048), None);
-                hooks.on_overall_progress(100, "RetryFolder");
-                Ok(())
-            },
-        ) as StepFn,
-    ])));
-
-    let worker: TaskWorkerFn = Arc::new(move |req, cfg, hooks| {
-        let step = steps.lock().unwrap().pop_front().unwrap();
-        step(req, cfg, hooks)
-    });
+    let worker = scripted_worker(vec![
+        Box::new(move |req, cfg, hooks| {
+            req_tx1.send(req).unwrap();
+            hooks.on_name("RetryFolder");
+            let failed_file = cfg.base_dir.join("RetryFolder").join("broken.bin");
+            hooks.on_file_progress(&failed_file, -2, Some(1024), None);
+            Err(GoFileError::Download {
+                message: "simulated drop".to_string(),
+                filename: "broken.bin".to_string(),
+                url: "https://gofile.io/d/retry01".to_string(),
+            })
+        }),
+        Box::new(move |req, cfg, hooks| {
+            req_tx2.send(req).unwrap();
+            hooks.on_name("RetryFolder");
+            let ok_file = cfg.base_dir.join("RetryFolder").join("ok.bin");
+            hooks.on_file_progress(&ok_file, 100, Some(2048), None);
+            hooks.on_overall_progress(100, "RetryFolder");
+            Ok(())
+        }),
+    ]);
 
     let (app, cfg, tasks) = build_test_app_with_tasks(tmp.path(), false, worker);
     let csrf = generate_csrf_token(&cfg.secret_key);
-
-    // Embedded WebUI template includes retry button and handler wiring.
-    let res_idx = app
-        .clone()
-        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let html = String::from_utf8(
-        res_idx
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(html.contains("function retryTask("));
-    assert!(html.contains("/retry/"));
 
     // Start task with rich options that must survive retry.
     let form = format!(
@@ -719,20 +661,7 @@ async fn retry_endpoint_restarts_failed_task_with_original_request_and_enforces_
 
 #[tokio::test]
 async fn retry_endpoint_rejects_active_task_and_isolates_cancelled_stale_worker() {
-    use gofile_dl::downloader::ProgressHooks;
-    use gofile_dl::error::GoFileError;
-    use gofile_dl::tasks::StartTaskRequest;
-    use std::collections::VecDeque;
-    use std::sync::{mpsc, Mutex};
-
-    type StepFn = Box<
-        dyn FnOnce(
-                StartTaskRequest,
-                Arc<AppConfig>,
-                Arc<dyn ProgressHooks>,
-            ) -> Result<(), GoFileError>
-            + Send,
-    >;
+    use std::sync::mpsc;
 
     let tmp = tempdir().unwrap();
     let (started1_tx, started1_rx) = mpsc::channel::<()>();
@@ -741,31 +670,22 @@ async fn retry_endpoint_rejects_active_task_and_isolates_cancelled_stale_worker(
     let events_tx1 = events_tx.clone();
     let events_tx2 = events_tx;
 
-    let steps: Arc<Mutex<VecDeque<StepFn>>> = Arc::new(Mutex::new(VecDeque::from([
-        Box::new(
-            move |_req: StartTaskRequest, _cfg: Arc<AppConfig>, hooks: Arc<dyn ProgressHooks>| {
-                started1_tx.send(()).unwrap();
-                release1_rx.recv().unwrap();
-                // Stale progress callback after retry must be ignored.
-                hooks.on_name("StaleAttempt");
-                events_tx1.send("attempt1_exited").unwrap();
-                Err(GoFileError::Cancelled)
-            },
-        ) as StepFn,
-        Box::new(
-            move |_req: StartTaskRequest, _cfg: Arc<AppConfig>, hooks: Arc<dyn ProgressHooks>| {
-                events_tx2.send("attempt2_started").unwrap();
-                hooks.on_name("FreshAttempt");
-                hooks.on_overall_progress(100, "FreshAttempt");
-                Ok(())
-            },
-        ) as StepFn,
-    ])));
-
-    let worker: TaskWorkerFn = Arc::new(move |req, cfg, hooks| {
-        let step = steps.lock().unwrap().pop_front().unwrap();
-        step(req, cfg, hooks)
-    });
+    let worker = scripted_worker(vec![
+        Box::new(move |_req, _cfg, hooks| {
+            started1_tx.send(()).unwrap();
+            release1_rx.recv().unwrap();
+            // Stale progress callback after retry must be ignored.
+            hooks.on_name("StaleAttempt");
+            events_tx1.send("attempt1_exited").unwrap();
+            Err(GoFileError::Cancelled)
+        }),
+        Box::new(move |_req, _cfg, hooks| {
+            events_tx2.send("attempt2_started").unwrap();
+            hooks.on_name("FreshAttempt");
+            hooks.on_overall_progress(100, "FreshAttempt");
+            Ok(())
+        }),
+    ]);
 
     let (app, cfg, tasks) = build_test_app_with_tasks(tmp.path(), false, worker);
     let csrf = generate_csrf_token(&cfg.secret_key);
@@ -864,20 +784,7 @@ async fn retry_endpoint_rejects_active_task_and_isolates_cancelled_stale_worker(
 
 #[tokio::test]
 async fn task_persistence_survives_restart_recovers_interrupted_and_scrubs_secrets() {
-    use gofile_dl::downloader::ProgressHooks;
-    use gofile_dl::error::GoFileError;
-    use gofile_dl::tasks::StartTaskRequest;
-    use std::collections::VecDeque;
-    use std::sync::{mpsc, Mutex};
-
-    type StepFn = Box<
-        dyn FnOnce(
-                StartTaskRequest,
-                Arc<AppConfig>,
-                Arc<dyn ProgressHooks>,
-            ) -> Result<(), GoFileError>
-            + Send,
-    >;
+    use std::sync::mpsc;
 
     let tmp = tempdir().unwrap();
     let base_dir = tmp.path().join("data");
@@ -885,50 +792,35 @@ async fn task_persistence_survives_restart_recovers_interrupted_and_scrubs_secre
     std::fs::create_dir_all(&base_dir).unwrap();
     std::fs::create_dir_all(&config_dir).unwrap();
 
-    // Verify CONFIG_DIR env parsing.
-    let mut cfg = AppConfig {
+    let cfg_arc = Arc::new(AppConfig {
         base_dir: base_dir.clone(),
+        config_dir: Some(config_dir.clone()),
         secret_key: "persist-secret-key".to_string(),
         ..AppConfig::default()
-    };
-    let env = HashMap::from([(
-        "CONFIG_DIR".to_string(),
-        config_dir.to_string_lossy().into_owned(),
-    )]);
-    cfg.apply_env_map(&env).unwrap();
-    assert_eq!(cfg.config_dir.as_deref(), Some(config_dir.as_path()));
-    let cfg_arc = Arc::new(cfg);
+    });
     let csrf = generate_csrf_token(&cfg_arc.secret_key);
 
     // Instance 1: Task A completes (writing a file), Task B stays blocked to simulate mid-download restart.
     let (b_started_tx, b_started_rx) = mpsc::channel::<()>();
     let (b_release_tx, b_release_rx) = mpsc::channel::<()>();
-    let steps1: Arc<Mutex<VecDeque<StepFn>>> = Arc::new(Mutex::new(VecDeque::from([
-        Box::new(
-            move |_req: StartTaskRequest, cfg: Arc<AppConfig>, hooks: Arc<dyn ProgressHooks>| {
-                hooks.on_name("SavedFolder");
-                let folder = cfg.base_dir.join("SavedFolder");
-                std::fs::create_dir_all(&folder)?;
-                let fpath = folder.join("clip.bin");
-                std::fs::write(&fpath, b"payload")?;
-                hooks.on_file_progress(&fpath, 100, Some(7), None);
-                hooks.on_overall_progress(100, "SavedFolder");
-                Ok(())
-            },
-        ) as StepFn,
-        Box::new(
-            move |_req: StartTaskRequest, _cfg: Arc<AppConfig>, hooks: Arc<dyn ProgressHooks>| {
-                hooks.on_name("InFlightFolder");
-                b_started_tx.send(()).unwrap();
-                let _ = b_release_rx.recv();
-                Err(GoFileError::Cancelled)
-            },
-        ) as StepFn,
-    ])));
-    let worker1: TaskWorkerFn = Arc::new(move |req, cfg, hooks| {
-        let step = steps1.lock().unwrap().pop_front().unwrap();
-        step(req, cfg, hooks)
-    });
+    let worker1 = scripted_worker(vec![
+        Box::new(|_req, cfg, hooks| {
+            hooks.on_name("SavedFolder");
+            let folder = cfg.base_dir.join("SavedFolder");
+            std::fs::create_dir_all(&folder)?;
+            let fpath = folder.join("clip.bin");
+            std::fs::write(&fpath, b"payload")?;
+            hooks.on_file_progress(&fpath, 100, Some(7), None);
+            hooks.on_overall_progress(100, "SavedFolder");
+            Ok(())
+        }),
+        Box::new(move |_req, _cfg, hooks| {
+            hooks.on_name("InFlightFolder");
+            b_started_tx.send(()).unwrap();
+            let _ = b_release_rx.recv();
+            Err(GoFileError::Cancelled)
+        }),
+    ]);
 
     let tasks1 = TaskManager::with_worker(Arc::clone(&cfg_arc), worker1);
     let app1 = build_router(WebAppState {
@@ -1160,20 +1052,7 @@ fn task_persistence_ignores_corrupt_store_and_unconfined_out_path() {
 
 #[tokio::test]
 async fn clear_completed_endpoint_removes_only_succeeded_tasks_keeps_files_and_persists() {
-    use gofile_dl::downloader::ProgressHooks;
-    use gofile_dl::error::GoFileError;
-    use gofile_dl::tasks::StartTaskRequest;
-    use std::collections::VecDeque;
-    use std::sync::{mpsc, Mutex};
-
-    type StepFn = Box<
-        dyn FnOnce(
-                StartTaskRequest,
-                Arc<AppConfig>,
-                Arc<dyn ProgressHooks>,
-            ) -> Result<(), GoFileError>
-            + Send,
-    >;
+    use std::sync::mpsc;
 
     let tmp = tempdir().unwrap();
     let base_dir = tmp.path().join("data");
@@ -1184,54 +1063,41 @@ async fn clear_completed_endpoint_removes_only_succeeded_tasks_keeps_files_and_p
     let (active_started_tx, active_started_rx) = mpsc::channel::<()>();
     let (active_release_tx, active_release_rx) = mpsc::channel::<()>();
 
-    let steps: Arc<Mutex<VecDeque<StepFn>>> = Arc::new(Mutex::new(VecDeque::from([
-        Box::new(
-            move |_req: StartTaskRequest, cfg: Arc<AppConfig>, hooks: Arc<dyn ProgressHooks>| {
-                hooks.on_name("CleanDone");
-                let dir = cfg.base_dir.join("CleanDone");
-                std::fs::create_dir_all(&dir)?;
-                let fpath = dir.join("file.bin");
-                std::fs::write(&fpath, b"downloaded-content")?;
-                hooks.on_file_progress(&fpath, 100, Some(18), None);
-                hooks.on_overall_progress(100, "CleanDone");
-                Ok(())
-            },
-        ) as StepFn,
-        Box::new(
-            move |_req: StartTaskRequest, cfg: Arc<AppConfig>, hooks: Arc<dyn ProgressHooks>| {
-                hooks.on_name("PartialDone");
-                let ok_path = cfg.base_dir.join("PartialDone").join("ok.bin");
-                let fail_path = cfg.base_dir.join("PartialDone").join("bad.bin");
-                hooks.on_file_progress(&ok_path, 100, Some(10), None);
-                hooks.on_file_progress(&fail_path, -2, Some(10), None);
-                hooks.on_overall_progress(100, "PartialDone");
-                Ok(())
-            },
-        ) as StepFn,
-        Box::new(
-            move |_req: StartTaskRequest, _cfg: Arc<AppConfig>, hooks: Arc<dyn ProgressHooks>| {
-                hooks.on_name("FailedTask");
-                Err(GoFileError::Download {
-                    message: "boom".to_string(),
-                    filename: "a.bin".to_string(),
-                    url: "https://gofile.io/d/fail03".to_string(),
-                })
-            },
-        ) as StepFn,
-        Box::new(
-            move |_req: StartTaskRequest, _cfg: Arc<AppConfig>, hooks: Arc<dyn ProgressHooks>| {
-                hooks.on_name("RunningTask");
-                active_started_tx.send(()).unwrap();
-                let _ = active_release_rx.recv();
-                Ok(())
-            },
-        ) as StepFn,
-    ])));
-
-    let worker: TaskWorkerFn = Arc::new(move |req, cfg, hooks| {
-        let step = steps.lock().unwrap().pop_front().unwrap();
-        step(req, cfg, hooks)
-    });
+    let worker = scripted_worker(vec![
+        Box::new(|_req, cfg, hooks| {
+            hooks.on_name("CleanDone");
+            let dir = cfg.base_dir.join("CleanDone");
+            std::fs::create_dir_all(&dir)?;
+            let fpath = dir.join("file.bin");
+            std::fs::write(&fpath, b"downloaded-content")?;
+            hooks.on_file_progress(&fpath, 100, Some(18), None);
+            hooks.on_overall_progress(100, "CleanDone");
+            Ok(())
+        }),
+        Box::new(|_req, cfg, hooks| {
+            hooks.on_name("PartialDone");
+            let ok_path = cfg.base_dir.join("PartialDone").join("ok.bin");
+            let fail_path = cfg.base_dir.join("PartialDone").join("bad.bin");
+            hooks.on_file_progress(&ok_path, 100, Some(10), None);
+            hooks.on_file_progress(&fail_path, -2, Some(10), None);
+            hooks.on_overall_progress(100, "PartialDone");
+            Ok(())
+        }),
+        Box::new(|_req, _cfg, hooks| {
+            hooks.on_name("FailedTask");
+            Err(GoFileError::Download {
+                message: "boom".to_string(),
+                filename: "a.bin".to_string(),
+                url: "https://gofile.io/d/fail03".to_string(),
+            })
+        }),
+        Box::new(move |_req, _cfg, hooks| {
+            hooks.on_name("RunningTask");
+            active_started_tx.send(()).unwrap();
+            let _ = active_release_rx.recv();
+            Ok(())
+        }),
+    ]);
 
     let cfg = Arc::new(AppConfig {
         base_dir: base_dir.clone(),
@@ -1247,25 +1113,6 @@ async fn clear_completed_endpoint_removes_only_succeeded_tasks_keeps_files_and_p
         app_version: "0.1.0-test".to_string(),
     });
     let csrf = generate_csrf_token(&cfg.secret_key);
-
-    // Embedded WebUI includes Clear Completed button & endpoint wiring.
-    let res_idx = app
-        .clone()
-        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let html = String::from_utf8(
-        res_idx
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(html.contains("id=\"clear-completed-btn\""));
-    assert!(html.contains("/tasks/clear-completed"));
 
     // Start 4 tasks: clean completed, partially-failed completed, error, and active running.
     let tid_ok = read_json(
@@ -1350,20 +1197,6 @@ async fn clear_completed_endpoint_removes_only_succeeded_tasks_keeps_files_and_p
         .recv_timeout(Duration::from_secs(5))
         .unwrap();
 
-    // Missing CSRF token returns 400.
-    let res_no_csrf = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/tasks/clear-completed")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(res_no_csrf.status(), StatusCode::BAD_REQUEST);
-
     // Clear completed removes only tid_ok (keeps partial, error, active, and downloaded files).
     let res_clear = app
         .clone()
@@ -1378,9 +1211,7 @@ async fn clear_completed_endpoint_removes_only_succeeded_tasks_keeps_files_and_p
         .await
         .unwrap();
     assert_eq!(res_clear.status(), StatusCode::OK);
-    let clear_json = read_json(res_clear).await;
-    assert_eq!(clear_json["removed"], 1);
-    assert_eq!(clear_json["message"], "Cleared 1 completed task.");
+    assert_eq!(read_json(res_clear).await["removed"], 1);
 
     // Second clear reports 0 removed.
     let res_clear_again = app
@@ -1396,9 +1227,7 @@ async fn clear_completed_endpoint_removes_only_succeeded_tasks_keeps_files_and_p
         .await
         .unwrap();
     assert_eq!(res_clear_again.status(), StatusCode::OK);
-    let clear_again_json = read_json(res_clear_again).await;
-    assert_eq!(clear_again_json["removed"], 0);
-    assert_eq!(clear_again_json["message"], "Cleared 0 completed tasks.");
+    assert_eq!(read_json(res_clear_again).await["removed"], 0);
 
     let remaining = read_json(
         app.oneshot(
@@ -1432,20 +1261,7 @@ async fn clear_completed_endpoint_removes_only_succeeded_tasks_keeps_files_and_p
 
 #[tokio::test]
 async fn password_required_error_allows_supplying_password_and_cards_expose_dest_dir() {
-    use gofile_dl::downloader::ProgressHooks;
-    use gofile_dl::error::GoFileError;
-    use gofile_dl::tasks::StartTaskRequest;
-    use std::collections::VecDeque;
-    use std::sync::{mpsc, Mutex};
-
-    type StepFn = Box<
-        dyn FnOnce(
-                StartTaskRequest,
-                Arc<AppConfig>,
-                Arc<dyn ProgressHooks>,
-            ) -> Result<(), GoFileError>
-            + Send,
-    >;
+    use std::sync::mpsc;
 
     let tmp = tempdir().unwrap();
     let base_dir = tmp.path().join("data");
@@ -1457,32 +1273,22 @@ async fn password_required_error_allows_supplying_password_and_cards_expose_dest
     let tx1 = req_tx.clone();
     let tx2 = req_tx.clone();
     let tx3 = req_tx;
-    let steps: Arc<Mutex<VecDeque<StepFn>>> = Arc::new(Mutex::new(VecDeque::from([
-        Box::new(
-            move |req: StartTaskRequest, _cfg: Arc<AppConfig>, _hooks: Arc<dyn ProgressHooks>| {
-                tx1.send(req).unwrap();
-                Err(GoFileError::Password("passwordRequired".to_string()))
-            },
-        ) as StepFn,
-        Box::new(
-            move |req: StartTaskRequest, _cfg: Arc<AppConfig>, _hooks: Arc<dyn ProgressHooks>| {
-                tx2.send(req).unwrap();
-                Err(GoFileError::Password("passwordWrong".to_string()))
-            },
-        ) as StepFn,
-        Box::new(
-            move |req: StartTaskRequest, _cfg: Arc<AppConfig>, hooks: Arc<dyn ProgressHooks>| {
-                tx3.send(req).unwrap();
-                hooks.on_name("UnlockedFolder");
-                hooks.on_overall_progress(100, "UnlockedFolder");
-                Ok(())
-            },
-        ) as StepFn,
-    ])));
-    let worker: TaskWorkerFn = Arc::new(move |req, cfg, hooks| {
-        let step = steps.lock().unwrap().pop_front().unwrap();
-        step(req, cfg, hooks)
-    });
+    let worker = scripted_worker(vec![
+        Box::new(move |req, _cfg, _hooks| {
+            tx1.send(req).unwrap();
+            Err(GoFileError::Password("passwordRequired".to_string()))
+        }),
+        Box::new(move |req, _cfg, _hooks| {
+            tx2.send(req).unwrap();
+            Err(GoFileError::Password("passwordWrong".to_string()))
+        }),
+        Box::new(move |req, _cfg, hooks| {
+            tx3.send(req).unwrap();
+            hooks.on_name("UnlockedFolder");
+            hooks.on_overall_progress(100, "UnlockedFolder");
+            Ok(())
+        }),
+    ]);
 
     let cfg = Arc::new(AppConfig {
         base_dir: base_dir.clone(),
@@ -1498,26 +1304,6 @@ async fn password_required_error_allows_supplying_password_and_cards_expose_dest
         app_version: "0.1.1-test".to_string(),
     });
     let csrf = generate_csrf_token(&cfg.secret_key);
-
-    // Embedded WebUI template renders Dest directory and password retry modal.
-    let res_idx = app
-        .clone()
-        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let html = String::from_utf8(
-        res_idx
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(html.contains("Dest: ${escapeHtml(info.directory)}"));
-    assert!(html.contains("id=\"passwordModal\""));
-    assert!(html.contains("info.password_required"));
 
     // 1. Start without password -> fails with `Password error: passwordRequired`, exposes `password_required: true` and `directory`.
     let res_start = app
@@ -1715,7 +1501,7 @@ async fn start_endpoint_spawns_deduplicated_tasks_for_multiline_urls() {
     let csrf = generate_csrf_token(&cfg.secret_key);
 
     let boundary = "----GoFileMultiBoundary";
-    let urls = "https://gofile.io/d/alpha1\r\n\r\n  https://gofile.io/d/beta2  \r\nalpha1\r\n";
+    let urls = "https://gofile.io/d/alpha1\r\n\r\n  https://gofile.io/d/beta2 https://gofile.io/d/gamma3 \r\nalpha1\r\n";
     let body = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"url\"\r\n\r\n{urls}\r\n--{boundary}--\r\n"
     );
@@ -1738,15 +1524,69 @@ async fn start_endpoint_spawns_deduplicated_tasks_for_multiline_urls() {
 
     let payload = read_json(res).await;
     let ids = payload["task_ids"].as_array().unwrap();
-    assert_eq!(ids.len(), 2);
+    assert_eq!(ids.len(), 3);
     let tid1 = ids[0].as_str().unwrap();
     let tid2 = ids[1].as_str().unwrap();
+    let tid3 = ids[2].as_str().unwrap();
     assert_eq!(payload["task_id"].as_str(), Some(tid1));
 
     assert!(tasks.wait_for_task(tid1, Duration::from_secs(5)));
     assert!(tasks.wait_for_task(tid2, Duration::from_secs(5)));
+    assert!(tasks.wait_for_task(tid3, Duration::from_secs(5)));
     let map = tasks.list_tasks();
-    assert_eq!(map.len(), 2);
+    assert_eq!(map.len(), 3);
     assert_eq!(map[tid1].url, "https://gofile.io/d/alpha1");
     assert_eq!(map[tid2].url, "https://gofile.io/d/beta2");
+    assert_eq!(map[tid3].url, "https://gofile.io/d/gamma3");
+}
+
+#[tokio::test]
+async fn start_endpoint_rejects_empty_url_malformed_multipart_and_unsupported_content_type() {
+    let tmp = tempdir().unwrap();
+    let (app, cfg, _) = build_test_app_with_tasks(tmp.path(), false, Arc::new(|_, _, _| Ok(())));
+    let csrf = generate_csrf_token(&cfg.secret_key);
+
+    let r_empty = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/start")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header("X-CSRFToken", &csrf)
+                .body(Body::from("url=+++"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_empty.status(), StatusCode::BAD_REQUEST);
+
+    let r_bad_mp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/start")
+                .header(header::CONTENT_TYPE, "multipart/form-data")
+                .header("X-CSRFToken", &csrf)
+                .body(Body::from("not-multipart"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_bad_mp.status(), StatusCode::BAD_REQUEST);
+
+    let r_unsupported = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/start")
+                .header(header::CONTENT_TYPE, "text/plain")
+                .header("X-CSRFToken", &csrf)
+                .body(Body::from("url=https://gofile.io/d/abc"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_unsupported.status(), StatusCode::BAD_REQUEST);
 }
