@@ -596,3 +596,47 @@ fn test_md5_verified_skip_and_redownload_on_mismatch() {
     assert_eq!(s_root.root_name, "solo.bin");
     assert_eq!(s_root.root_path, root_file);
 }
+
+#[cfg(unix)]
+#[test]
+fn test_md5_skip_rejects_symlink_and_replaces_with_regular_file() {
+    let tmp = tempdir().unwrap();
+    let outside_file = tmp.path().join("outside.bin");
+    std::fs::write(&outside_file, b"hello").unwrap();
+
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let dest = out_dir.join("solo.bin");
+    std::os::unix::fs::symlink(&outside_file, &dest).unwrap();
+
+    let mock = MockTransport::default();
+    mock.gets.lock().unwrap().push_back(Ok(r#"{
+        "status": "ok",
+        "data": {
+            "type": "file",
+            "name": "solo.bin",
+            "link": "https://store/solo.bin",
+            "size": 5,
+            "md5": "5d41402abc4b2a76b9719d911017c592"
+        }
+    }"#
+    .to_string()));
+    mock.streams.lock().unwrap().push_back(Ok(ScriptedStream {
+        status: 200,
+        content_length: Some(5),
+        body: b"hello".to_vec(),
+    }));
+
+    let mut client =
+        GoFileClient::new(mock, Some("tok".to_string()), WebsiteTokenConfig::default());
+    let opts = DownloadOptions::new(&out_dir);
+    let summary = execute_download(&mut client, "md5sym1", &opts, &NoopHooks).unwrap();
+    assert_eq!(summary.files_skipped, 0);
+    assert_eq!(summary.files_downloaded, 1);
+    assert_eq!(client.transport().stream_calls.load(Ordering::Relaxed), 1);
+
+    let meta = std::fs::symlink_metadata(&dest).unwrap();
+    assert!(!meta.file_type().is_symlink());
+    assert!(meta.file_type().is_file());
+    assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+}

@@ -389,10 +389,11 @@ fn local_file_matches_md5(
     let Some(expected) = expected_md5.and_then(parse_md5_hex) else {
         return Ok(None);
     };
-    let Ok(meta) = fs::metadata(path) else {
+    // Use `symlink_metadata` so symlinks are never hashed/skipped across confinement boundaries.
+    let Ok(meta) = fs::symlink_metadata(path) else {
         return Ok(None);
     };
-    if !meta.is_file() {
+    if !meta.file_type().is_file() {
         return Ok(None);
     }
     let len = meta.len();
