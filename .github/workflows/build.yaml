@@ -79,7 +79,7 @@ jobs:
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
-          shared-key: "check-debug0-${{ hashFiles('Cargo.toml', '.github/workflows/build.yaml') }}"
+          shared-key: "check-debug0"
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check formatting
