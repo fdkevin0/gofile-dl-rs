@@ -6,7 +6,7 @@ use gofile_dl::client::{
     extract_embedded_content_json, ByteStreamResponse, GoFileClient, HttpTransport,
 };
 use gofile_dl::downloader::{
-    download_file, execute_download, DownloadOptions, NoopHooks, ProgressHooks,
+    download_file, execute_download, DownloadOptions, DownloadSummary, NoopHooks, ProgressHooks,
 };
 use gofile_dl::error::GoFileError;
 use gofile_dl::token::WebsiteTokenConfig;
@@ -639,4 +639,97 @@ fn test_md5_skip_rejects_symlink_and_replaces_with_regular_file() {
     assert!(!meta.file_type().is_symlink());
     assert!(meta.file_type().is_file());
     assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+}
+
+#[derive(Default)]
+struct SummaryCaptureHooks {
+    summary: Mutex<Option<DownloadSummary>>,
+}
+
+impl ProgressHooks for SummaryCaptureHooks {
+    fn on_summary(&self, summary: &DownloadSummary) {
+        *self.summary.lock().unwrap() = Some(summary.clone());
+    }
+}
+
+#[test]
+fn test_incremental_sync_redownloads_stale_md5_and_missing_local_file() {
+    // MD5("world") = 7d793037a0760186574b0282f2f435e7 (5 bytes)
+    let tmp = tempdir().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let out_dir = tmp.path().join("out");
+    let folder = out_dir.join("SyncBox");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    // Existing file with stale content, missing tracked file, and existing unhashed tracked file.
+    std::fs::write(folder.join("stale.bin"), b"hello").unwrap();
+    std::fs::write(folder.join("unhashed.bin"), b"keep").unwrap();
+
+    let mut tracker = DownloadTracker::with_config_dir(&cfg_dir, "syncbox1", None).unwrap();
+    tracker.mark_downloaded("f_stale", "stale.bin").unwrap();
+    tracker.mark_downloaded("f_deleted", "deleted.bin").unwrap();
+    tracker
+        .mark_downloaded("f_unhashed", "unhashed.bin")
+        .unwrap();
+
+    let mock = MockTransport::default();
+    mock.gets.lock().unwrap().push_back(Ok(r#"{
+        "status": "ok",
+        "data": {
+            "type": "folder",
+            "name": "SyncBox",
+            "children": {
+                "f_deleted": {
+                    "type": "file",
+                    "name": "deleted.bin",
+                    "link": "https://store/deleted.bin",
+                    "size": 3
+                },
+                "f_stale": {
+                    "type": "file",
+                    "name": "stale.bin",
+                    "link": "https://store/stale.bin",
+                    "size": 5,
+                    "md5": "7d793037a0760186574b0282f2f435e7"
+                },
+                "f_unhashed": {
+                    "type": "file",
+                    "name": "unhashed.bin",
+                    "link": "https://store/unhashed.bin",
+                    "size": 4
+                }
+            }
+        }
+    }"#
+    .to_string()));
+    // BTreeMap iterates keys alphabetically: f_deleted, f_stale, f_unhashed.
+    mock.streams.lock().unwrap().extend([
+        Ok(ScriptedStream {
+            status: 200,
+            content_length: Some(3),
+            body: b"NEW".to_vec(),
+        }),
+        Ok(ScriptedStream {
+            status: 200,
+            content_length: Some(5),
+            body: b"world".to_vec(),
+        }),
+    ]);
+
+    let mut client =
+        GoFileClient::new(mock, Some("tok".to_string()), WebsiteTokenConfig::default());
+    let mut opts = DownloadOptions::new(&out_dir);
+    opts.incremental = true;
+    opts.config_dir = Some(cfg_dir);
+    let hooks = SummaryCaptureHooks::default();
+
+    let summary = execute_download(&mut client, "syncbox1", &opts, &hooks).unwrap();
+    assert_eq!(summary.files_downloaded, 2);
+    assert_eq!(summary.files_skipped, 1);
+    assert_eq!(summary.files_failed, 0);
+    assert_eq!(client.transport().stream_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(std::fs::read(folder.join("stale.bin")).unwrap(), b"world");
+    assert_eq!(std::fs::read(folder.join("deleted.bin")).unwrap(), b"NEW");
+    assert_eq!(std::fs::read(folder.join("unhashed.bin")).unwrap(), b"keep");
+    assert_eq!(hooks.summary.lock().unwrap().as_ref(), Some(&summary));
 }

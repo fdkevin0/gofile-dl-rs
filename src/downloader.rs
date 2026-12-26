@@ -113,6 +113,8 @@ pub trait ProgressHooks: Send + Sync {
         _retry_info: Option<&str>,
     ) {
     }
+    /// Reports final download/skip counts upon successful completion.
+    fn on_summary(&self, _summary: &DownloadSummary) {}
     /// Returns `true` while the user has paused the task.
     fn is_paused(&self) -> bool {
         false
@@ -173,6 +175,7 @@ pub fn execute_download<T: HttpTransport>(
             url: url_or_id.to_string(),
         });
     }
+    hooks.on_summary(&summary);
     Ok(summary)
 }
 
@@ -307,22 +310,29 @@ fn download_tracked_file<T: HttpTransport>(
             .unwrap_or(raw_name);
         hooks.on_name(display_name);
     }
-    if let Some(ref trk) = tracker {
-        if trk.is_downloaded(file_id, raw_name) {
-            hooks.on_file_progress(&file_path, 100, None, None);
-            summary.files_skipped += 1;
-            return Ok(file_path);
+    // Only skip when a regular file exists on disk (never skip symlinks or missing files).
+    if let Ok(meta) = fs::symlink_metadata(&file_path) {
+        if meta.file_type().is_file() {
+            if let Some(expected_md5) = remote_md5.and_then(parse_md5_hex) {
+                if local_file_matches_md5(&file_path, meta.len(), remote_size, expected_md5, hooks)?
+                {
+                    let _ = fs::remove_file(part_file_path(&file_path));
+                    if let Some(trk) = tracker {
+                        trk.mark_downloaded(file_id, raw_name)?;
+                    }
+                    hooks.on_file_progress(&file_path, 100, Some(meta.len()), None);
+                    summary.files_skipped += 1;
+                    return Ok(file_path);
+                }
+            } else if tracker
+                .as_deref()
+                .is_some_and(|trk| trk.is_downloaded(file_id, raw_name))
+            {
+                hooks.on_file_progress(&file_path, 100, Some(meta.len()), None);
+                summary.files_skipped += 1;
+                return Ok(file_path);
+            }
         }
-    }
-    if let Some(matched_size) = local_file_matches_md5(&file_path, remote_size, remote_md5, hooks)?
-    {
-        let _ = fs::remove_file(part_file_path(&file_path));
-        if let Some(trk) = tracker {
-            trk.mark_downloaded(file_id, raw_name)?;
-        }
-        hooks.on_file_progress(&file_path, 100, Some(matched_size), None);
-        summary.files_skipped += 1;
-        return Ok(file_path);
     }
 
     let Some(link) = link_opt.filter(|l| !l.is_empty()) else {
@@ -382,26 +392,16 @@ fn resolve_folder_path(
 
 fn local_file_matches_md5(
     path: &Path,
+    local_len: u64,
     expected_size: Option<u64>,
-    expected_md5: Option<&str>,
+    expected: [u8; 16],
     hooks: &dyn ProgressHooks,
-) -> Result<Option<u64>, GoFileError> {
-    let Some(expected) = expected_md5.and_then(parse_md5_hex) else {
-        return Ok(None);
-    };
-    // Use `symlink_metadata` so symlinks are never hashed/skipped across confinement boundaries.
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return Ok(None);
-    };
-    if !meta.file_type().is_file() {
-        return Ok(None);
-    }
-    let len = meta.len();
-    if expected_size.is_some_and(|s| s != len) {
-        return Ok(None);
+) -> Result<bool, GoFileError> {
+    if expected_size.is_some_and(|s| s != local_len) {
+        return Ok(false);
     }
     let Ok(mut file) = fs::File::open(path) else {
-        return Ok(None);
+        return Ok(false);
     };
     let mut hasher = Md5::new();
     let mut buf = vec![0u8; 64 * 1024];
@@ -413,12 +413,12 @@ fn local_file_matches_md5(
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return Ok(None),
+            Err(_) => return Ok(false),
         };
         hasher.update(&buf[..read]);
     }
     let digest: [u8; 16] = hasher.finalize().into();
-    Ok((digest == expected).then_some(len))
+    Ok(digest == expected)
 }
 
 fn parse_md5_hex(hex: &str) -> Option<[u8; 16]> {

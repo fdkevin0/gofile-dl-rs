@@ -12,7 +12,7 @@ pub use crate::browse::{
 
 use crate::client::{GoFileClient, ReqwestTransport};
 use crate::config::AppConfig;
-use crate::downloader::{execute_download, DownloadOptions, ProgressHooks};
+use crate::downloader::{execute_download, DownloadOptions, DownloadSummary, ProgressHooks};
 use crate::error::GoFileError;
 use crate::token::WebsiteTokenConfig;
 use crate::transfer::remove_path_and_part;
@@ -135,6 +135,8 @@ fn running_snapshot(
         files: Vec::new(),
         paused: false,
         password_required: false,
+        files_downloaded: 0,
+        files_skipped: 0,
         out_path,
     }
 }
@@ -779,6 +781,23 @@ impl ProgressHooks for TaskProgressBridge {
             return;
         };
         upsert_file_record(&mut t.snapshot.files, key, progress, size, retry_info);
+    }
+
+    fn on_summary(&self, summary: &DownloadSummary) {
+        let Ok(mut map) = self.inner.write() else {
+            return;
+        };
+        let Some(t) = map
+            .get_mut(&self.task_id)
+            .filter(|t| t.attempt == self.attempt)
+        else {
+            return;
+        };
+        t.snapshot.files_downloaded = summary.files_downloaded;
+        t.snapshot.files_skipped = summary.files_skipped;
+        if summary.files_downloaded == 0 {
+            t.snapshot.download_speed = 0.0;
+        }
     }
 
     fn is_paused(&self) -> bool {

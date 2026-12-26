@@ -6,7 +6,7 @@ use axum::http::{header, Method, Request, StatusCode};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use gofile_dl::config::{AppConfig, AuthConfig, CsrfConfig};
-use gofile_dl::downloader::ProgressHooks;
+use gofile_dl::downloader::{DownloadSummary, ProgressHooks};
 use gofile_dl::error::GoFileError;
 use gofile_dl::security::{generate_csrf_token, verify_basic_auth, verify_csrf_token};
 use gofile_dl::tasks::{StartTaskRequest, TaskManager, TaskWorkerFn};
@@ -1589,4 +1589,169 @@ async fn start_endpoint_rejects_empty_url_malformed_multipart_and_unsupported_co
         .await
         .unwrap();
     assert_eq!(r_unsupported.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn retry_completed_task_reports_sync_summary_zeroes_skip_speed_and_loads_legacy_store() {
+    let tmp = tempdir().unwrap();
+    let base_dir = tmp.path().join("data");
+    let config_dir = tmp.path().join("cfg");
+    std::fs::create_dir_all(&base_dir).unwrap();
+    std::fs::create_dir_all(&config_dir).unwrap();
+
+    let worker = scripted_worker(vec![
+        Box::new(|_req, cfg, hooks| {
+            hooks.on_name("UpdatesBox");
+            let f1 = cfg.base_dir.join("UpdatesBox").join("a.bin");
+            hooks.on_file_progress(&f1, 100, Some(2048), None);
+            hooks.on_overall_progress(100, "UpdatesBox");
+            hooks.on_summary(&DownloadSummary {
+                root_name: "UpdatesBox".to_string(),
+                root_path: cfg.base_dir.join("UpdatesBox"),
+                files_downloaded: 2,
+                files_skipped: 0,
+                files_failed: 0,
+            });
+            Ok(())
+        }),
+        Box::new(|_req, cfg, hooks| {
+            hooks.on_name("UpdatesBox");
+            let f1 = cfg.base_dir.join("UpdatesBox").join("a.bin");
+            hooks.on_file_progress(&f1, 100, Some(4096), None);
+            hooks.on_overall_progress(100, "UpdatesBox");
+            hooks.on_summary(&DownloadSummary {
+                root_name: "UpdatesBox".to_string(),
+                root_path: cfg.base_dir.join("UpdatesBox"),
+                files_downloaded: 0,
+                files_skipped: 2,
+                files_failed: 0,
+            });
+            Ok(())
+        }),
+    ]);
+
+    let cfg = Arc::new(AppConfig {
+        base_dir: base_dir.clone(),
+        config_dir: Some(config_dir.clone()),
+        secret_key: "updates-secret-key".to_string(),
+        ..AppConfig::default()
+    });
+    let tasks = TaskManager::with_worker(Arc::clone(&cfg), worker);
+    let app = build_router(WebAppState {
+        config: Arc::clone(&cfg),
+        tasks: tasks.clone(),
+        template_path: None,
+        app_version: "0.1.0-test".to_string(),
+    });
+    let csrf = generate_csrf_token(&cfg.secret_key);
+
+    // 1. Initial download finishes with 2 files downloaded.
+    let res_start = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/start")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header("X-CSRFToken", &csrf)
+                .body(Body::from(
+                    "url=https%3A%2F%2Fgofile.io%2Fd%2Fupd01&incremental=true",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_start.status(), StatusCode::ACCEPTED);
+    let tid = read_json(res_start).await["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(tasks.wait_for_task(&tid, Duration::from_secs(5)));
+
+    let snap1 = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/tasks")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(snap1[&tid]["status"], "completed");
+    assert_eq!(snap1[&tid]["files_downloaded"], 2);
+    assert_eq!(snap1[&tid]["files_skipped"], 0);
+
+    // 2. Check Updates (POST /retry/{id}) re-runs completed task in place and zeroes speed when all skipped.
+    let res_check = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/retry/{tid}"))
+                .header("X-CSRFToken", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_check.status(), StatusCode::ACCEPTED);
+    assert_eq!(read_json(res_check).await["task_id"], tid);
+    assert!(tasks.wait_for_task(&tid, Duration::from_secs(5)));
+
+    let snap2 = read_json(
+        app.oneshot(
+            Request::builder()
+                .uri("/tasks")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(snap2[&tid]["status"], "completed");
+    assert_eq!(snap2[&tid]["files_downloaded"], 0);
+    assert_eq!(snap2[&tid]["files_skipped"], 2);
+    assert_eq!(snap2[&tid]["download_speed"], 0.0);
+
+    // 3. Legacy persisted `tasks.json` missing `files_downloaded` and `files_skipped` defaults both to 0.
+    let legacy_store = serde_json::json!({
+        "version": 1,
+        "tasks": {
+            "legacy-done": {
+                "snapshot": {
+                    "progress": 100,
+                    "overall_progress": 100,
+                    "current_folder": "Legacy",
+                    "download_speed": 0.0,
+                    "status": "completed",
+                    "error_message": "",
+                    "url": "https://gofile.io/d/legacy01",
+                    "name": "Legacy",
+                    "timestamp": 9_999_999_999.0,
+                    "files": [],
+                    "paused": false
+                },
+                "request": {
+                    "url": "https://gofile.io/d/legacy01",
+                    "retries": 3,
+                    "strip_emojis": false,
+                    "incremental": true,
+                    "folder_pattern": "NEW"
+                }
+            }
+        }
+    });
+    std::fs::write(
+        config_dir.join("tasks.json"),
+        serde_json::to_string(&legacy_store).unwrap(),
+    )
+    .unwrap();
+    let recovered = TaskManager::with_worker(cfg, Arc::new(|_, _, _| Ok(())));
+    let loaded = recovered.list_tasks();
+    assert_eq!(loaded["legacy-done"].files_downloaded, 0);
+    assert_eq!(loaded["legacy-done"].files_skipped, 0);
 }

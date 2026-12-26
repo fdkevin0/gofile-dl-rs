@@ -911,6 +911,25 @@
             ? `<div class="alert alert-danger py-2 my-2 small">${escapeHtml(info.error_message)}</div>`
             : "";
 
+        const downloadedCount = Number(info.files_downloaded) || 0;
+        const skippedCount = Number(info.files_skipped) || 0;
+        let syncSummaryText = "";
+        if (
+          info.status === "completed" &&
+          (downloadedCount > 0 || skippedCount > 0)
+        ) {
+          if (downloadedCount === 0) {
+            syncSummaryText = `Up to date (${skippedCount} skipped)`;
+          } else if (skippedCount > 0) {
+            syncSummaryText = `${downloadedCount} downloaded, ${skippedCount} skipped`;
+          } else {
+            syncSummaryText = `${downloadedCount} downloaded`;
+          }
+        }
+        const syncSummaryHTML = syncSummaryText
+          ? `<p class="mb-1 small text-muted"><i class="bi bi-check2-circle me-1"></i>${escapeHtml(syncSummaryText)}</p>`
+          : "";
+
         body.innerHTML = `
           ${badgeHTML}
           <div class="d-flex justify-content-between card-header-flex">
@@ -933,6 +952,7 @@
           <p class="mb-1">Folder Progress: <span class="fw-bold">${Number(info.overall_progress) || 0}%</span>
               | Current: <span class="text-muted">${escapeHtml(info.current_folder || "N/A")}</span></p>
           ${info.download_speed ? `<p class="mb-1">Speed: <span class="text-success fw-bold">${formatFileSize(info.download_speed)}/s</span></p>` : ""}
+          ${syncSummaryHTML}
           <div class="progress mb-3">
             <div class="progress-bar${info.status === "running" ? " progress-bar-striped progress-bar-animated" : ""}" role="progressbar"
                   style="width: ${Number(info.progress) || 0}%;" aria-valuenow="${Number(info.progress) || 0}"
@@ -1054,6 +1074,13 @@
           retryBtn.innerHTML = `<i class="bi bi-arrow-clockwise me-1"></i>Retry`;
           retryBtn.addEventListener("click", () => retryTask(taskId));
           controls.appendChild(retryBtn);
+        } else if (info.status === "completed") {
+          const checkBtn = document.createElement("button");
+          checkBtn.type = "button";
+          checkBtn.className = "btn btn-outline-primary btn-sm";
+          checkBtn.innerHTML = `<i class="bi bi-arrow-repeat me-1"></i>Check Updates`;
+          checkBtn.addEventListener("click", () => checkUpdates(taskId));
+          controls.appendChild(checkBtn);
         }
         body.appendChild(controls);
         card.appendChild(body);
@@ -1152,6 +1179,12 @@
           body: password ? { password } : undefined,
           onSuccess: () => "Task retrying",
           errorMsg: "Failed to retry task",
+        });
+      }
+      function checkUpdates(taskId) {
+        postTaskAction("/retry/" + encodeURIComponent(taskId), {
+          onSuccess: () => "Checking for updates",
+          errorMsg: "Failed to check for updates",
         });
       }
       function pauseTask(taskId) {
