@@ -63,7 +63,8 @@ jobs:
             MODE="release"
             SUBJECT="$(git log -1 --format=%s)"
             echo "Commit subject: ${SUBJECT}"
-            if [[ ! "${SUBJECT}" =~ ^(feat|fix|perf)(\([^)]+\))?!?: ]]; then
+            RELEASE_SUBJECT_RE='^(feat|fix|perf)(\([^)]+\))?!?:'
+            if [[ ! "${SUBJECT}" =~ ${RELEASE_SUBJECT_RE} ]]; then
               echo "Skipping release for non-releasing commit type."
               echo "should_release=false" >> "${GITHUB_OUTPUT}"
               echo "mode=${MODE}" >> "${GITHUB_OUTPUT}"
