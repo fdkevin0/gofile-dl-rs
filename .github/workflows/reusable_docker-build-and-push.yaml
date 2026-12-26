@@ -1,93 +1,250 @@
-name: Build And Push Docker image
+name: Build And Push Docker Image
 
 on:
   workflow_call:
     inputs:
       publish:
         type: boolean
-        description: Whether to publish the image to GitHub Container Registry (GHCR)
+        description: Publish image manifests and zstd build cache to GHCR
         required: false
-        default: true
+        default: false
+      multi_arch:
+        type: boolean
+        description: Build both linux/amd64 and linux/arm64 natively (true) or linux/amd64 only (false)
+        required: false
+        default: false
       version:
         type: string
+        description: Release version (e.g. 0.20261227.0) injected as APP_VERSION and Docker tag
         required: false
-        description: the string to extract semver labels from. If empty, only the rolling branch tag is published.
         default: ""
-      platforms:
+      ref:
         type: string
+        description: Git ref or commit SHA to check out (defaults to github.sha)
         required: false
-        description: Target platforms for buildx
-        default: "linux/amd64,linux/arm64"
+        default: ""
+      export_binaries:
+        type: boolean
+        description: Export compiled Linux binaries from the Dockerfile binaries stage as workflow artifacts
+        required: false
+        default: false
+    outputs:
+      digest:
+        description: Merged multi-arch manifest digest in GHCR (sha256:...)
+        value: ${{ jobs.merge-manifest.outputs.digest }}
+      image:
+        description: Lowercase GHCR image reference (ghcr.io/<owner>/<repo>)
+        value: ${{ jobs.merge-manifest.outputs.image }}
   workflow_dispatch:
     inputs:
       publish:
         type: boolean
-        description: Whether to publish the image to GitHub Container Registry (GHCR)
+        description: Publish image manifests and zstd build cache to GHCR
         required: false
-        default: true
+        default: false
+      multi_arch:
+        type: boolean
+        description: Build both linux/amd64 and linux/arm64 natively (true) or linux/amd64 only (false)
+        required: false
+        default: false
       version:
         type: string
+        description: Release version (e.g. 0.20261227.0) injected as APP_VERSION and Docker tag
         required: false
-        description: the string to extract semver labels from. If empty, only the rolling branch tag is published.
         default: ""
-      platforms:
+      ref:
         type: string
+        description: Git ref or commit SHA to check out (defaults to github.sha)
         required: false
-        description: Target platforms for buildx
-        default: "linux/amd64,linux/arm64"
+        default: ""
+      export_binaries:
+        type: boolean
+        description: Export compiled Linux binaries from the Dockerfile binaries stage as workflow artifacts
+        required: false
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
-  build_and_push:
-    name: Docker Build and Push (GHCR)
-    runs-on: ubuntu-latest
+  build:
+    name: Docker Build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(inputs.multi_arch && '{"include":[{"arch":"amd64","runner":"ubuntu-24.04"},{"arch":"arm64","runner":"ubuntu-24.04-arm"}]}' || '{"include":[{"arch":"amd64","runner":"ubuntu-24.04"}]}') }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Checkout code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.version }}
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
 
-      - name: Extract Docker metadata
+      - name: Resolve image name and version
+        id: image
+        env:
+          REPO: ${{ github.repository }}
+          RAW_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          VERSION="${RAW_VERSION#v}"
+          if [[ -z "${VERSION}" ]]; then
+            VERSION="0.0.0-dev"
+          fi
+          echo "name=ghcr.io/${REPO,,}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Extract Docker OCI labels
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ${{ steps.image.outputs.name }}
           tags: |
-            type=semver,pattern={{version}},value=${{ inputs.version }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.version }}
-            type=semver,pattern={{major}},value=${{ inputs.version }}
-            type=raw,value=latest,enable=${{ inputs.version != '' }}
-            type=raw,value=main,enable=${{ github.ref == 'refs/heads/main' }}
-            type=ref,event=pr
-            type=ref,event=branch,enable=${{ github.ref != 'refs/heads/main' }}
+            type=raw,value=${{ steps.image.outputs.version }}
           flavor: |
             latest=false
-
-      - name: Set up QEMU
-        if: ${{ contains(inputs.platforms, 'arm64') }}
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Login to GitHub Container Registry
-        if: ${{ inputs.publish }}
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push Docker image
+      - name: Build Docker image
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
-          platforms: ${{ inputs.platforms }}
-          push: ${{ inputs.publish }}
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: linux/${{ matrix.arch }}
+          provenance: false
           labels: ${{ steps.meta.outputs.labels }}
-          # use layer caching. Don't forget mode=max to also cache the build image
-          # (vs only the final image - mode: min)
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          build-args: |
+            APP_VERSION=${{ steps.image.outputs.version }}
+          outputs: ${{ inputs.publish && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', steps.image.outputs.name) || '' }}
+          cache-from: type=registry,ref=${{ steps.image.outputs.name }}:buildcache-${{ matrix.arch }}
+          cache-to: ${{ inputs.publish && format('type=registry,ref={0}:buildcache-{1},mode=max,image-manifest=true,oci-mediatypes=true,compression=zstd', steps.image.outputs.name, matrix.arch) || '' }}
+
+      - name: Record pushed digest
+        if: ${{ inputs.publish }}
+        env:
+          ARCH: ${{ matrix.arch }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::Invalid image digest: ${DIGEST}"; exit 1; }
+          mkdir -p /tmp/digests
+          printf '%s\n' "${DIGEST}" > "/tmp/digests/${ARCH}.digest"
+
+      - name: Upload digest artifact
+        if: ${{ inputs.publish }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docker-digest-${{ matrix.arch }}
+          path: /tmp/digests/${{ matrix.arch }}.digest
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Export release binary from cached builder stage
+        if: ${{ inputs.export_binaries }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          target: binaries
+          platforms: linux/${{ matrix.arch }}
+          provenance: false
+          build-args: |
+            APP_VERSION=${{ steps.image.outputs.version }}
+          outputs: type=local,dest=/tmp/binaries
+          cache-from: type=registry,ref=${{ steps.image.outputs.name }}:buildcache-${{ matrix.arch }}
+
+      - name: Stage and smoke-test release binary
+        if: ${{ inputs.export_binaries }}
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/export
+          install -m 0755 /tmp/binaries/gofile-dl "/tmp/export/gofile-dl-linux-${ARCH}"
+          "/tmp/export/gofile-dl-linux-${ARCH}" --version
+
+      - name: Upload release binary artifact
+        if: ${{ inputs.export_binaries }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binary-linux-${{ matrix.arch }}
+          path: /tmp/export/gofile-dl-linux-${{ matrix.arch }}
+          retention-days: 1
+          if-no-files-found: error
+
+  merge-manifest:
+    name: Merge Multi-Arch Manifest (GHCR)
+    needs: [build]
+    if: ${{ inputs.publish }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.merge.outputs.digest }}
+      image: ${{ steps.merge.outputs.image }}
+    steps:
+      - name: Download per-arch digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: docker-digest-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create multi-arch manifest and tags
+        id: merge
+        env:
+          REPO: ${{ github.repository }}
+          RAW_VERSION: ${{ inputs.version }}
+          GIT_SHA: ${{ inputs.ref || github.sha }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          IMAGE="ghcr.io/${REPO,,}"
+          VERSION="${RAW_VERSION#v}"
+
+          SOURCES=()
+          for f in /tmp/digests/*.digest; do
+            digest="$(tr -d '[:space:]' < "$f")"
+            [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::Invalid digest in ${f}: ${digest}"; exit 1; }
+            SOURCES+=("${IMAGE}@${digest}")
+          done
+          if (( ${#SOURCES[@]} == 0 )); then
+            echo "::error::No per-arch digests found in /tmp/digests"
+            exit 1
+          fi
+
+          TAGS=()
+          if [[ -n "${VERSION}" ]]; then
+            PRIMARY_TAG="${IMAGE}:${VERSION}"
+            TAGS+=(-t "${PRIMARY_TAG}" -t "${IMAGE}:latest")
+          else
+            PRIMARY_TAG="${IMAGE}:sha-${GIT_SHA:0:7}"
+            TAGS+=(-t "${PRIMARY_TAG}")
+          fi
+
+          docker buildx imagetools create "${TAGS[@]}" "${SOURCES[@]}"
+          DIGEST="$(docker buildx imagetools inspect "${PRIMARY_TAG}" --format '{{.Manifest.Digest}}')"
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::Unexpected merged manifest digest: ${DIGEST}"; exit 1; }
+
+          echo "digest=${DIGEST}" >> "${GITHUB_OUTPUT}"
+          echo "image=${IMAGE}" >> "${GITHUB_OUTPUT}"
+          echo "Published ${PRIMARY_TAG} (${DIGEST})"

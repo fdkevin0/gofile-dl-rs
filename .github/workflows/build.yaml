@@ -1,18 +1,15 @@
-name: Lint and Build
+name: CI
 
 on:
   pull_request:
     branches:
       - "main"
-      - "release-please-**"
   push:
     branches:
       - "main"
-      - "develop"
-    paths-ignore:
-      - README.md
-      - CHANGELOG.md
-      - "scripts/**"
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
   workflow_dispatch:
 
 permissions:
@@ -20,33 +17,144 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  lint:
-    if: ${{ !startsWith(github.event.pull_request.title || github.event.head_commit.message || '', 'docs') }}
-    uses: ./.github/workflows/lint.yaml
-    secrets: inherit # pass all secrets to the called workflow
-
-  test:
-    if: ${{ !startsWith(github.event.pull_request.title || github.event.head_commit.message || '', 'docs') }}
-    uses: ./.github/workflows/test.yaml
-    needs: [lint]
-    secrets: inherit # pass all secrets to the called workflow
-
-  build:
-    if: >-
-      ${{
-        !startsWith(github.event.pull_request.title || github.event.head_commit.message || '', 'docs')
-        && !(github.event_name == 'push' && github.ref == 'refs/heads/main' && (startsWith(github.event.head_commit.message || '', 'chore(main): release') || startsWith(github.event.head_commit.message || '', 'chore: release')))
-      }}
+  changes:
+    name: Detect Changed Paths
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
+      pull-requests: read
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      docker: ${{ steps.filter.outputs.docker }}
+      dockerfile: ${{ steps.filter.outputs.dockerfile }}
+    steps:
+      - name: Classify changed files
+        if: ${{ github.event_name == 'pull_request' }}
+        id: filter
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            rust:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'src/**'
+              - 'tests/**'
+              - 'templates/**'
+              - '.github/workflows/build.yaml'
+            docker:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'src/**'
+              - 'templates/**'
+              - 'config.yml'
+              - 'Dockerfile'
+              - '.dockerignore'
+              - '.github/workflows/reusable_docker-build-and-push.yaml'
+            dockerfile:
+              - 'Dockerfile'
+
+  check:
+    name: Rust Check (fmt, clippy, test)
+    needs: [changes]
+    if: ${{ github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain with rustfmt & clippy
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          shared-key: "check-debug0-${{ hashFiles('Cargo.toml', '.github/workflows/build.yaml') }}"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy lints
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Run unit, integration, and proptest suite
+        run: cargo test --all-targets --profile dev --locked
+
+      - name: Run doctests
+        run: cargo test --doc --locked
+
+  dockerfile-lint:
+    name: Dockerfile Lint (Checkov)
+    needs: [changes]
+    if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.dockerfile == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Scan Dockerfile vulnerabilities using Checkov
+        uses: bridgecrewio/checkov-action@45edc9d8856b664db2ec251f5f8632361f0a67aa # v12.3139.0
+        with:
+          directory: .
+          framework: dockerfile
+          quiet: true
+          container_user: 1000
+
+  docker-pr:
+    name: Docker Build (PR)
+    needs: [changes]
+    if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.docker == 'true' }}
+    permissions:
+      contents: read
+      # Required by the reusable workflow's job-level declaration; publish is false so PRs never write to GHCR.
       packages: write
     uses: ./.github/workflows/reusable_docker-build-and-push.yaml
-    needs: [test]
-    secrets: inherit # pass all secrets to the called workflow
     with:
-      # Publish rolling :main image on push to main (semver & :latest are handled in release.yaml)
-      publish: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      platforms: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+      publish: false
+      multi_arch: false
+      ref: ${{ github.sha }}
+      export_binaries: false
+
+  ci-gate:
+    name: ci-gate
+    if: always()
+    needs: [changes, check, dockerfile-lint, docker-pr]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Verify required CI jobs passed or skipped
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CHECK_RESULT: ${{ needs.check.result }}
+          DOCKERFILE_LINT_RESULT: ${{ needs.dockerfile-lint.result }}
+          DOCKER_PR_RESULT: ${{ needs.docker-pr.result }}
+        run: |
+          set -euo pipefail
+          for pair in \
+            "changes:${CHANGES_RESULT}" \
+            "check:${CHECK_RESULT}" \
+            "dockerfile-lint:${DOCKERFILE_LINT_RESULT}" \
+            "docker-pr:${DOCKER_PR_RESULT}"; do
+            job="${pair%%:*}"
+            result="${pair#*:}"
+            echo "${job}: ${result}"
+            if [[ "${result}" != "success" && "${result}" != "skipped" ]]; then
+              echo "::error::Job '${job}' finished with status '${result}'"
+              exit 1
+            fi
+          done
