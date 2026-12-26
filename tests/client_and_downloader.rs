@@ -10,6 +10,7 @@ use gofile_dl::downloader::{
 };
 use gofile_dl::error::GoFileError;
 use gofile_dl::token::WebsiteTokenConfig;
+use gofile_dl::tracker::DownloadTracker;
 use std::collections::VecDeque;
 use std::io::Cursor;
 use std::path::Path;
@@ -30,6 +31,7 @@ struct MockTransport {
     gets: Mutex<VecDeque<Result<String, GoFileError>>>,
     streams: Mutex<VecDeque<Result<ScriptedStream, GoFileError>>>,
     seen_ranges: Mutex<Vec<String>>,
+    stream_calls: AtomicUsize,
     sleeps: AtomicUsize,
 }
 
@@ -60,6 +62,7 @@ impl HttpTransport for MockTransport {
         _url: &str,
         headers: &[(&str, &str)],
     ) -> Result<ByteStreamResponse, GoFileError> {
+        self.stream_calls.fetch_add(1, Ordering::Relaxed);
         for &(k, v) in headers {
             if k.eq_ignore_ascii_case("Range") {
                 self.seen_ranges.lock().unwrap().push(v.to_string());
@@ -418,4 +421,222 @@ fn test_embedded_json_scanner_referer_retry_and_root_file_errors() {
         client.fetch_contents("rl1", None),
         Err(GoFileError::RateLimited(_))
     ));
+}
+
+#[test]
+fn test_md5_verified_skip_and_redownload_on_mismatch() {
+    // MD5("hello")       = 5d41402abc4b2a76b9719d911017c592 (5 bytes)
+    // MD5("world")       = 7d793037a0760186574b0282f2f435e7 (5 bytes)
+    // MD5("hello world") = 5eb63bbbe01eeed093cb22bb8f5acdc3 (11 bytes)
+
+    // 1. Existing child file with matching size & MD5 (case-insensitive hex) skips HTTP stream,
+    //    cleans up stale `.part`, and records completion in incremental tracker.
+    let tmp = tempdir().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let out_dir = tmp.path().join("out");
+    let root_dir = out_dir.join("Album");
+    std::fs::create_dir_all(&root_dir).unwrap();
+    let existing = root_dir.join("match.bin");
+    let stale_part = root_dir.join("match.bin.part");
+    std::fs::write(&existing, b"hello").unwrap();
+    std::fs::write(&stale_part, b"stale").unwrap();
+
+    let mock_skip = MockTransport::default();
+    mock_skip.gets.lock().unwrap().push_back(Ok(r#"{
+        "status": "ok",
+        "data": {
+            "type": "folder",
+            "name": "Album",
+            "children": {
+                "f1": {
+                    "type": "file",
+                    "name": "match.bin",
+                    "link": "https://store/match.bin",
+                    "size": 5,
+                    "md5": "5D41402ABC4B2A76b9719d911017c592"
+                }
+            }
+        }
+    }"#
+    .to_string()));
+    let mut client_skip = GoFileClient::new(
+        mock_skip,
+        Some("tok".to_string()),
+        WebsiteTokenConfig::default(),
+    );
+    let mut opts_inc = DownloadOptions::new(&out_dir);
+    opts_inc.incremental = true;
+    opts_inc.config_dir = Some(cfg_dir.clone());
+
+    let s_skip = execute_download(&mut client_skip, "md5folder1", &opts_inc, &NoopHooks).unwrap();
+    assert_eq!(s_skip.files_skipped, 1);
+    assert_eq!(s_skip.files_downloaded, 0);
+    assert_eq!(
+        client_skip.transport().stream_calls.load(Ordering::Relaxed),
+        0
+    );
+    assert!(!stale_part.exists());
+    assert_eq!(std::fs::read(&existing).unwrap(), b"hello");
+    let tracker = DownloadTracker::with_config_dir(&cfg_dir, "md5folder1", None).unwrap();
+    assert!(tracker.is_downloaded("f1", "match.bin"));
+
+    // 2. Existing file with matching size (5) but mismatched MD5 re-downloads and overwrites.
+    let mock_hash_mismatch = MockTransport::default();
+    mock_hash_mismatch.gets.lock().unwrap().push_back(Ok(r#"{
+        "status": "ok",
+        "data": {
+            "type": "folder",
+            "name": "Album",
+            "children": {
+                "f1": {
+                    "type": "file",
+                    "name": "match.bin",
+                    "link": "https://store/match.bin",
+                    "size": 5,
+                    "md5": "7d793037a0760186574b0282f2f435e7"
+                }
+            }
+        }
+    }"#
+    .to_string()));
+    mock_hash_mismatch
+        .streams
+        .lock()
+        .unwrap()
+        .push_back(Ok(ScriptedStream {
+            status: 200,
+            content_length: Some(5),
+            body: b"world".to_vec(),
+        }));
+    let mut client_hash = GoFileClient::new(
+        mock_hash_mismatch,
+        Some("tok".to_string()),
+        WebsiteTokenConfig::default(),
+    );
+    let opts_plain = DownloadOptions::new(&out_dir);
+    let s_hash = execute_download(&mut client_hash, "md5folder2", &opts_plain, &NoopHooks).unwrap();
+    assert_eq!(s_hash.files_skipped, 0);
+    assert_eq!(s_hash.files_downloaded, 1);
+    assert_eq!(
+        client_hash.transport().stream_calls.load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(std::fs::read(&existing).unwrap(), b"world");
+
+    // 3. Existing file with mismatched size re-downloads and overwrites.
+    std::fs::write(&existing, b"hi").unwrap();
+    let mock_size_mismatch = MockTransport::default();
+    mock_size_mismatch.gets.lock().unwrap().push_back(Ok(r#"{
+        "status": "ok",
+        "data": {
+            "type": "folder",
+            "name": "Album",
+            "children": {
+                "f1": {
+                    "type": "file",
+                    "name": "match.bin",
+                    "link": "https://store/match.bin",
+                    "size": 5,
+                    "md5": "5d41402abc4b2a76b9719d911017c592"
+                }
+            }
+        }
+    }"#
+    .to_string()));
+    mock_size_mismatch
+        .streams
+        .lock()
+        .unwrap()
+        .push_back(Ok(ScriptedStream {
+            status: 200,
+            content_length: Some(5),
+            body: b"hello".to_vec(),
+        }));
+    let mut client_size = GoFileClient::new(
+        mock_size_mismatch,
+        Some("tok".to_string()),
+        WebsiteTokenConfig::default(),
+    );
+    let s_size = execute_download(&mut client_size, "md5folder3", &opts_plain, &NoopHooks).unwrap();
+    assert_eq!(s_size.files_skipped, 0);
+    assert_eq!(s_size.files_downloaded, 1);
+    assert_eq!(
+        client_size.transport().stream_calls.load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(std::fs::read(&existing).unwrap(), b"hello");
+
+    // 4. Single-file root share (`ContentNode`) with matching MD5 skips cleanly.
+    let root_file = out_dir.join("solo.bin");
+    std::fs::write(&root_file, b"hello world").unwrap();
+    let mock_root = MockTransport::default();
+    mock_root.gets.lock().unwrap().push_back(Ok(r#"{
+        "status": "ok",
+        "data": {
+            "type": "file",
+            "name": "solo.bin",
+            "link": "https://store/solo.bin",
+            "size": 11,
+            "md5": "5EB63BBBE01EEED093CB22BB8F5ACDC3"
+        }
+    }"#
+    .to_string()));
+    let mut client_root = GoFileClient::new(
+        mock_root,
+        Some("tok".to_string()),
+        WebsiteTokenConfig::default(),
+    );
+    let s_root = execute_download(&mut client_root, "md5root1", &opts_plain, &NoopHooks).unwrap();
+    assert_eq!(s_root.files_skipped, 1);
+    assert_eq!(s_root.files_downloaded, 0);
+    assert_eq!(
+        client_root.transport().stream_calls.load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(s_root.root_name, "solo.bin");
+    assert_eq!(s_root.root_path, root_file);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_md5_skip_rejects_symlink_and_replaces_with_regular_file() {
+    let tmp = tempdir().unwrap();
+    let outside_file = tmp.path().join("outside.bin");
+    std::fs::write(&outside_file, b"hello").unwrap();
+
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let dest = out_dir.join("solo.bin");
+    std::os::unix::fs::symlink(&outside_file, &dest).unwrap();
+
+    let mock = MockTransport::default();
+    mock.gets.lock().unwrap().push_back(Ok(r#"{
+        "status": "ok",
+        "data": {
+            "type": "file",
+            "name": "solo.bin",
+            "link": "https://store/solo.bin",
+            "size": 5,
+            "md5": "5d41402abc4b2a76b9719d911017c592"
+        }
+    }"#
+    .to_string()));
+    mock.streams.lock().unwrap().push_back(Ok(ScriptedStream {
+        status: 200,
+        content_length: Some(5),
+        body: b"hello".to_vec(),
+    }));
+
+    let mut client =
+        GoFileClient::new(mock, Some("tok".to_string()), WebsiteTokenConfig::default());
+    let opts = DownloadOptions::new(&out_dir);
+    let summary = execute_download(&mut client, "md5sym1", &opts, &NoopHooks).unwrap();
+    assert_eq!(summary.files_skipped, 0);
+    assert_eq!(summary.files_downloaded, 1);
+    assert_eq!(client.transport().stream_calls.load(Ordering::Relaxed), 1);
+
+    let meta = std::fs::symlink_metadata(&dest).unwrap();
+    assert!(!meta.file_type().is_symlink());
+    assert!(meta.file_type().is_file());
+    assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
 }

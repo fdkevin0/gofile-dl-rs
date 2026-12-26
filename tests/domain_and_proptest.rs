@@ -70,12 +70,15 @@ fn test_content_node_children_and_legacy_contents_fallback() {
             name: "a.bin".to_string(),
             link: Some("https://store/a.bin".to_string()),
             size: Some(42),
+            md5: None,
         },
     );
     let node = ContentNode {
         node_type: "folder".to_string(),
         name: "Folder".to_string(),
         link: None,
+        size: None,
+        md5: None,
         password_status: "passwordOk".to_string(),
         children_count: None,
         children: BTreeMap::new(),
