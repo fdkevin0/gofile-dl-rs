@@ -206,9 +206,8 @@ async fn handle_start(
     let urls: Vec<&str> = fields
         .get("url")
         .into_iter()
-        .flat_map(|s| s.lines())
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && seen.insert(parse_content_id(line).unwrap_or(line)))
+        .flat_map(|s| s.split_whitespace())
+        .filter(|item| seen.insert(parse_content_id(item).unwrap_or(item)))
         .collect();
     if urls.is_empty() {
         return (

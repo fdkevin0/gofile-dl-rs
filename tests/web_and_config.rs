@@ -1501,7 +1501,7 @@ async fn start_endpoint_spawns_deduplicated_tasks_for_multiline_urls() {
     let csrf = generate_csrf_token(&cfg.secret_key);
 
     let boundary = "----GoFileMultiBoundary";
-    let urls = "https://gofile.io/d/alpha1\r\n\r\n  https://gofile.io/d/beta2  \r\nalpha1\r\n";
+    let urls = "https://gofile.io/d/alpha1\r\n\r\n  https://gofile.io/d/beta2 https://gofile.io/d/gamma3 \r\nalpha1\r\n";
     let body = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"url\"\r\n\r\n{urls}\r\n--{boundary}--\r\n"
     );
@@ -1524,17 +1524,20 @@ async fn start_endpoint_spawns_deduplicated_tasks_for_multiline_urls() {
 
     let payload = read_json(res).await;
     let ids = payload["task_ids"].as_array().unwrap();
-    assert_eq!(ids.len(), 2);
+    assert_eq!(ids.len(), 3);
     let tid1 = ids[0].as_str().unwrap();
     let tid2 = ids[1].as_str().unwrap();
+    let tid3 = ids[2].as_str().unwrap();
     assert_eq!(payload["task_id"].as_str(), Some(tid1));
 
     assert!(tasks.wait_for_task(tid1, Duration::from_secs(5)));
     assert!(tasks.wait_for_task(tid2, Duration::from_secs(5)));
+    assert!(tasks.wait_for_task(tid3, Duration::from_secs(5)));
     let map = tasks.list_tasks();
-    assert_eq!(map.len(), 2);
+    assert_eq!(map.len(), 3);
     assert_eq!(map[tid1].url, "https://gofile.io/d/alpha1");
     assert_eq!(map[tid2].url, "https://gofile.io/d/beta2");
+    assert_eq!(map[tid3].url, "https://gofile.io/d/gamma3");
 }
 
 #[tokio::test]
