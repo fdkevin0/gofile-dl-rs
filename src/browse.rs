@@ -62,6 +62,12 @@ pub struct TaskSnapshot {
     /// True when the task failed due to a missing or incorrect GoFile share password.
     #[serde(default)]
     pub password_required: bool,
+    /// Number of files downloaded in the latest run.
+    #[serde(default)]
+    pub files_downloaded: usize,
+    /// Number of files skipped (already up to date) in the latest run.
+    #[serde(default)]
+    pub files_skipped: usize,
     /// Resolved output path on disk (used by `/delete/{task_id}`).
     #[serde(skip_serializing)]
     pub out_path: Option<PathBuf>,
