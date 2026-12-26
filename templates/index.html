@@ -207,16 +207,16 @@
       <form id="download-form" class="mb-3">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
         <div class="mb-3">
-          <label for="url" class="form-label">GoFile URL</label>
-          <input
-            type="text"
-            class="form-control form-control-lg"
+          <label for="url" class="form-label">GoFile URLs (one per line)</label>
+          <textarea
+            class="form-control"
             id="url"
             name="url"
-            placeholder="https://gofile.io/d/foobar"
+            rows="3"
+            placeholder="https://gofile.io/d/foobar&#10;https://gofile.io/d/bazqux"
             autocomplete="off"
             required
-          />
+          ></textarea>
         </div>
         <div class="row">
           <div class="col-md-6 mb-3">
@@ -716,7 +716,15 @@
               if (data.error) {
                 showToast(data.error, "danger");
               } else {
-                showToast("Download started", "success");
+                const count = Array.isArray(data.task_ids)
+                  ? data.task_ids.length
+                  : 1;
+                showToast(
+                  count > 1
+                    ? `Started ${count} downloads`
+                    : "Download started",
+                  "success",
+                );
                 document.getElementById("url").value = "";
                 loadTasks();
               }

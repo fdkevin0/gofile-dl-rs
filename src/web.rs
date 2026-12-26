@@ -17,6 +17,7 @@ use crate::tasks::{
     browse_confined_directory, resolve_confined_output_dir, RetryTaskStatus, StartTaskRequest,
     TaskManager,
 };
+use crate::token::parse_content_id_slice;
 use axum::body::Bytes;
 use axum::extract::{FromRequest, Multipart, Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -26,7 +27,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -201,11 +202,17 @@ async fn handle_start(
         }
     }
 
-    let url = fields
+    let mut seen = HashSet::new();
+    let urls: Vec<&str> = fields
         .get("url")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    if url.is_empty() {
+        .into_iter()
+        .flat_map(|s| s.lines())
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty() && seen.insert(parse_content_id_slice(line).unwrap_or(line))
+        })
+        .collect();
+    if urls.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "URL is required"})),
@@ -227,9 +234,23 @@ async fn handle_start(
             .into_response();
     };
 
-    let start_req = build_start_request(&state.config, &fields, url, resolved_dir);
-    let task_id = state.tasks.start_task(start_req);
-    (StatusCode::ACCEPTED, Json(json!({"task_id": task_id}))).into_response()
+    let task_ids: Vec<String> = urls
+        .into_iter()
+        .map(|url| {
+            let req = build_start_request(
+                &state.config,
+                &fields,
+                url.to_string(),
+                resolved_dir.clone(),
+            );
+            state.tasks.start_task(req)
+        })
+        .collect();
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({"task_id": task_ids[0], "task_ids": task_ids})),
+    )
+        .into_response()
 }
 
 async fn decode_form_fields(
