@@ -18,10 +18,15 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+const APP_VERSION: &str = match option_env!("APP_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 #[derive(Debug, Parser)]
 #[command(
     name = "gofile-dl",
-    version,
+    version = APP_VERSION,
     about = "GoFile.io CLI & Web Downloader (100% Safe Rust)"
 )]
 struct Cli {
@@ -220,7 +225,7 @@ fn run_server(
         config: cfg_arc,
         tasks,
         template_path: template_path.exists().then_some(template_path),
-        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        app_version: APP_VERSION.to_string(),
     };
     let router = build_router(state);
 

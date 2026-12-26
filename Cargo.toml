@@ -1,6 +1,7 @@
 [package]
 name = "gofile-dl"
-version = "0.2.0"
+version = "0.0.0-dev"
+publish = false
 edition = "2021"
 rust-version = "1.85"
 description = "High-performance, 100% Safe Rust GoFile.io CLI & Web Downloader"
@@ -18,11 +19,12 @@ path = "src/lib.rs"
 [[bin]]
 name = "gofile-dl"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["form", "http1", "json", "multipart", "query", "tokio"] }
 base64 = "0.22"
-clap = { version = "4.5", features = ["derive", "env"] }
+clap = { version = "4.5", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
 dotenvy = "0.15"
 hmac = "0.12"
 md-5 = "0.10"
@@ -36,12 +38,18 @@ uuid = { version = "1.11", features = ["v4"] }
 
 [dev-dependencies]
 http-body-util = "0.1"
-proptest = "1.6"
+proptest = { version = "1.6", default-features = false, features = ["std"] }
 tempfile = "3.14"
 tower = { version = "0.5", features = ["util"] }
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 opt-level = 3
-lto = "fat"
-codegen-units = 1
+lto = "thin"
+strip = "symbols"
 panic = "abort"
