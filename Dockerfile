@@ -1,44 +1,27 @@
 # syntax=docker/dockerfile:1
-FROM --platform=$BUILDPLATFORM rust:1-bookworm AS builder
-ARG BUILDARCH
-ARG TARGETARCH
 
+FROM lukemathwalker/cargo-chef:latest-rust-1-bookworm AS chef
 WORKDIR /src
-RUN if [ -n "$TARGETARCH" ] && [ "$BUILDARCH" != "$TARGETARCH" ]; then \
-      if [ "$TARGETARCH" = "arm64" ]; then \
-        apt-get update && \
-        apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross && \
-        rm -rf /var/lib/apt/lists/*; \
-      elif [ "$TARGETARCH" = "amd64" ]; then \
-        apt-get update && \
-        apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu libc6-dev-amd64-cross && \
-        rm -rf /var/lib/apt/lists/*; \
-      fi; \
-    fi
+
+FROM chef AS planner
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS builder
+COPY --from=planner /src/recipe.json recipe.json
+RUN cargo chef cook --release --locked --recipe-path recipe.json
+
+ARG APP_VERSION=0.0.0-dev
+ENV APP_VERSION=${APP_VERSION}
 
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY templates ./templates
+RUN cargo build --release --locked
 
-ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-    CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
-    CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc
-
-RUN case "$TARGETARCH" in \
-      amd64) RUST_TARGET="x86_64-unknown-linux-gnu" ;; \
-      arm64) RUST_TARGET="aarch64-unknown-linux-gnu" ;; \
-      "")    RUST_TARGET="" ;; \
-      *)     echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
-    esac && \
-    if [ -n "$RUST_TARGET" ]; then \
-      rustup target add "$RUST_TARGET" && \
-      cargo build --release --locked --target "$RUST_TARGET" && \
-      cp "target/$RUST_TARGET/release/gofile-dl" /src/gofile-dl; \
-    else \
-      cargo build --release --locked && \
-      cp target/release/gofile-dl /src/gofile-dl; \
-    fi
+FROM scratch AS binaries
+COPY --from=builder /src/target/release/gofile-dl /gofile-dl
 
 FROM debian:bookworm-slim
 
@@ -52,7 +35,7 @@ RUN apt-get update && \
 RUN groupadd -r -g 1000 appuser && useradd -r -g appuser -u 1000 appuser
 RUN mkdir -p /app /data /config && chown -R appuser:appuser /app /data /config
 
-COPY --from=builder --chown=appuser:appuser /src/gofile-dl /usr/local/bin/gofile-dl
+COPY --from=builder --chown=appuser:appuser /src/target/release/gofile-dl /usr/local/bin/gofile-dl
 COPY --chown=appuser:appuser config.yml ./
 COPY --chown=appuser:appuser templates ./templates
 

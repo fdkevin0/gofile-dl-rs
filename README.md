@@ -26,6 +26,10 @@ Originally ported from [martadams89/gofile-dl](https://github.com/martadams89/go
 
 ## Quick Start
 
+### Pre-built Binaries
+
+Download standalone pre-built release binaries (with `SHA256SUMS.txt` and build provenance attestations) from [GitHub Releases](https://github.com/fdkevin0/gofile-dl-rs/releases).
+
 ### Build from Source
 
 ```bash
@@ -59,7 +63,7 @@ cargo build --release
 
 ```bash
 # Run pre-built multi-arch image from GHCR (amd64 / arm64)
-# Use :latest for the latest stable release, or :main for rolling main builds
+# Use :latest for the latest release, or a pinned CalVer tag such as :0.YYYYMMDD.N
 docker run -d --name gofile-dl \
   -p 2355:2355 \
   -v "$(pwd)/downloads:/data" \
