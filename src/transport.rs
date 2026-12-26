@@ -6,11 +6,9 @@
 //! behavior while using `reqwest::blocking::Client` (`rustls-tls` + SOCKS5) in production.
 
 use crate::error::{is_connection_reset_message, GoFileError};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Streaming HTTP response returned by [`HttpTransport::open_stream`].
@@ -134,11 +132,7 @@ impl HttpTransport for ReqwestTransport {
             .and_then(reqwest::blocking::Response::error_for_status)
             .map_err(|e| map_reqwest_err(&e, url))?;
         let status = resp.status().as_u16();
-        let content_length = resp
-            .headers()
-            .get(reqwest::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok());
+        let content_length = resp.content_length();
         Ok(ByteStreamResponse {
             status,
             content_length,
@@ -239,12 +233,6 @@ impl ContentNode {
             &self.contents
         }
     }
-
-    /// Counts immediate child entries in this node (matching `GoFile.count_files`).
-    #[must_use]
-    pub fn count_files(&self) -> usize {
-        self.effective_children().len()
-    }
 }
 
 /// Extracts embedded JSON content metadata from GoFile HTML fallback pages.
@@ -260,29 +248,32 @@ impl ContentNode {
 /// ```
 #[must_use]
 pub fn extract_embedded_content_json(html: &str) -> Option<ContentNode> {
-    static EMBEDDED_PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
-    let regexes = EMBEDDED_PATTERNS.get_or_init(|| {
-        [
-            r"(?s)contentData\s*=\s*(\{.*?\});",
-            r"(?s)var\s+content\s*=\s*(\{.*?\});",
-            r"(?s)window\.contentData\s*=\s*(\{.*?\});",
-            r"(?s)const\s+contentData\s*=\s*(\{.*?\});",
-        ]
-        .into_iter()
-        .filter_map(|p| Regex::new(p).ok())
-        .collect()
-    });
-
-    for re in regexes {
-        if let Some(node) = find_valid_node(re, html) {
-            return Some(node);
+    for marker in ["contentData", "var"] {
+        let mut rest = html;
+        while let Some(pos) = rest.find(marker) {
+            let after_marker = &rest[pos + marker.len()..];
+            let candidate = if marker == "var" {
+                after_marker
+                    .starts_with(char::is_whitespace)
+                    .then(|| after_marker.trim_start().strip_prefix("content"))
+                    .flatten()
+            } else {
+                Some(after_marker)
+            };
+            if let Some(json_start) = candidate
+                .and_then(|s| s.trim_start().strip_prefix('='))
+                .map(str::trim_start)
+                .filter(|s| s.starts_with('{'))
+            {
+                if let Some(Ok(node)) = serde_json::Deserializer::from_str(json_start)
+                    .into_iter::<ContentNode>()
+                    .next()
+                {
+                    return Some(node);
+                }
+            }
+            rest = after_marker;
         }
     }
     None
-}
-
-fn find_valid_node(re: &Regex, html: &str) -> Option<ContentNode> {
-    re.captures_iter(html)
-        .filter_map(|caps| caps.get(1))
-        .find_map(|m| serde_json::from_str::<ContentNode>(m.as_str()).ok())
 }

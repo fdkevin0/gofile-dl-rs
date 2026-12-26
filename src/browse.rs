@@ -68,15 +68,19 @@ pub struct TaskSnapshot {
 }
 
 /// Validated parameters submitted to `POST /start` or `POST /`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StartTaskRequest {
     /// GoFile share URL or bare content ID.
     pub url: String,
     /// Optional destination directory override.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub directory: Option<String>,
-    /// Optional password for protected shares.
+    /// Optional password for protected shares (never persisted to `tasks.json`).
+    #[serde(skip)]
     pub password: Option<String>,
     /// Optional bandwidth throttle in KB/s.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub throttle_kbps: Option<u64>,
     /// Bounded retry count (`0..=10`).
     pub retries: u32,
@@ -86,16 +90,15 @@ pub struct StartTaskRequest {
     pub incremental: bool,
     /// Pipe-separated folder rename patterns.
     pub folder_pattern: String,
-    /// Optional per-task premium token override.
+    /// Optional per-task premium token override (never persisted to `tasks.json`).
+    #[serde(skip)]
     pub premium_token: Option<String>,
 }
 
-impl StartTaskRequest {
-    /// Creates a minimal request for `url` using default retry and pattern settings.
-    #[must_use]
-    pub fn new(url: impl Into<String>) -> Self {
+impl Default for StartTaskRequest {
+    fn default() -> Self {
         Self {
-            url: url.into(),
+            url: String::new(),
             directory: None,
             password: None,
             throttle_kbps: None,
@@ -104,6 +107,17 @@ impl StartTaskRequest {
             incremental: false,
             folder_pattern: DEFAULT_FOLDER_PATTERNS.to_string(),
             premium_token: None,
+        }
+    }
+}
+
+impl StartTaskRequest {
+    /// Creates a minimal request for `url` using default retry and pattern settings.
+    #[must_use]
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            ..Self::default()
         }
     }
 }
@@ -138,25 +152,20 @@ pub fn derive_initial_task_name(url: &str, directory: Option<&str>) -> String {
 /// Returns [`GoFileError::Io`] if directory creation or probe file write fails.
 pub fn check_directory_writable(dir: &Path) -> Result<(), GoFileError> {
     fs::create_dir_all(dir)?;
-    let probe = dir.join(format!(".gofile_probe_{}", Uuid::new_v4().simple()));
-    fs::write(&probe, b"ok")?;
-    let _ = fs::remove_file(&probe);
-    Ok(())
+    probe_write(dir)
 }
 
 /// Returns `true` if `dir` already exists as a directory and is writable by the current UID.
 #[must_use]
 pub fn probe_existing_dir_writable(dir: &Path) -> bool {
-    if !dir.is_dir() {
-        return false;
-    }
-    let probe = dir.join(format!(".gofile_health_{}", Uuid::new_v4().simple()));
-    if fs::write(&probe, b"ok").is_ok() {
-        let _ = fs::remove_file(&probe);
-        true
-    } else {
-        false
-    }
+    dir.is_dir() && probe_write(dir).is_ok()
+}
+
+fn probe_write(dir: &Path) -> Result<(), GoFileError> {
+    let probe = dir.join(format!(".gofile_probe_{}", Uuid::new_v4().simple()));
+    fs::write(&probe, b"ok")?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
 }
 
 /// Resolves an optional task `directory` relative to canonical `base_dir`, permitting new

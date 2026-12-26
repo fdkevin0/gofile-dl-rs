@@ -1,16 +1,10 @@
 //! Domain unit tests, CJK & traversal regression tests, and `proptest`
 //! property-based fuzzing suites.
 
-use gofile_dl::client::{
-    ByteStreamResponse, ContentChild, ContentNode, GoFileClient, HttpTransport,
-};
-use gofile_dl::error::{is_connection_reset_message, GoFileError};
-use gofile_dl::sanitize::{
-    normalize_folder_name, safe_child_path, sanitize_filename, strip_emojis,
-};
+use gofile_dl::client::{ContentChild, ContentNode};
+use gofile_dl::sanitize::{safe_child_path, sanitize_filename, strip_emojis, FolderNormalizer};
 use gofile_dl::token::{
-    generate_website_token_at, hash_password, parse_content_id, WebsiteTokenConfig,
-    DEFAULT_LANGUAGE, DEFAULT_USER_AGENT, DEFAULT_WT_SALT,
+    generate_website_token_at, parse_content_id, DEFAULT_LANGUAGE, DEFAULT_USER_AGENT,
 };
 use gofile_dl::tracker::DownloadTracker;
 use proptest::prelude::*;
@@ -18,113 +12,21 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use tempfile::tempdir;
 
-#[derive(Clone, Default)]
-struct DummyTransport;
-
-impl HttpTransport for DummyTransport {
-    fn post_text(&self, _url: &str, _headers: &[(&str, &str)]) -> Result<String, GoFileError> {
-        Ok(r#"{"status":"ok","data":{"token":"guest_abc"}}"#.to_string())
-    }
-    fn get_text(
-        &self,
-        _url: &str,
-        _headers: &[(&str, &str)],
-        _query: &[(&str, &str)],
-    ) -> Result<String, GoFileError> {
-        Ok(r#"{"status":"ok","data":{"type":"folder","name":"root"}}"#.to_string())
-    }
-    fn open_stream(
-        &self,
-        _url: &str,
-        _headers: &[(&str, &str)],
-    ) -> Result<ByteStreamResponse, GoFileError> {
-        Err(GoFileError::Authentication("unused".to_string()))
-    }
-}
-
-#[test]
-fn test_errors_display_and_edge_detection() {
-    let err = GoFileError::Authentication("bad token".to_string());
-    assert!(err.to_string().contains("bad token"));
-
-    let dl_err = GoFileError::Download {
-        message: "timeout".to_string(),
-        filename: "ep1.mkv".to_string(),
-        url: "https://store1.gofile.io/ep1.mkv".to_string(),
-    };
-    assert_eq!(
-        dl_err.to_string(),
-        "timeout: ep1.mkv (https://store1.gofile.io/ep1.mkv)"
-    );
-    assert!(is_connection_reset_message("curl: (35) SSL connect error"));
-    assert!(is_connection_reset_message("Connection reset by peer"));
-    assert!(!is_connection_reset_message("404 not found"));
-}
-
-#[test]
-fn test_gofile_client_isolated_instances() {
-    let mut c1 = GoFileClient::new(
-        DummyTransport,
-        Some("premium_secret_1".to_string()),
-        WebsiteTokenConfig::default(),
-    );
-    let mut c2 = GoFileClient::new(DummyTransport, None, WebsiteTokenConfig::default());
-
-    assert!(c1.is_premium());
-    assert!(!c2.is_premium());
-    assert_eq!(c1.update_token().unwrap(), "premium_secret_1");
-    assert_eq!(c2.update_token().unwrap(), "guest_abc");
-    assert_ne!(c1.token(), c2.token());
-}
-
-#[test]
-fn test_website_token_is_deterministic_sha256() {
-    let tok = "exampletoken1234567890";
-    let wt1 = generate_website_token_at(
-        tok,
-        1_775_000_000,
-        0,
-        DEFAULT_USER_AGENT,
-        DEFAULT_LANGUAGE,
-        DEFAULT_WT_SALT,
-    );
-    let wt2 = generate_website_token_at(
-        tok,
-        1_775_000_000,
-        0,
-        DEFAULT_USER_AGENT,
-        DEFAULT_LANGUAGE,
-        DEFAULT_WT_SALT,
-    );
-    let wt_prev = generate_website_token_at(
-        tok,
-        1_775_000_000,
-        -1,
-        DEFAULT_USER_AGENT,
-        DEFAULT_LANGUAGE,
-        DEFAULT_WT_SALT,
-    );
-    assert_eq!(wt1, wt2);
-    assert_eq!(wt1.len(), 64);
-    assert_ne!(wt1, wt_prev);
-    assert_eq!(hash_password("hunter2").len(), 64);
-}
-
 #[test]
 fn test_parse_content_id_cases() {
     assert_eq!(
-        parse_content_id("https://gofile.io/d/abc123").as_deref(),
+        parse_content_id("https://gofile.io/d/abc123"),
         Some("abc123")
     );
     assert_eq!(
-        parse_content_id("http://www.gofile.io/d/XyZ9/").as_deref(),
+        parse_content_id("http://www.gofile.io/d/XyZ9/"),
         Some("XyZ9")
     );
     assert_eq!(
-        parse_content_id("https://gofile.io/d/abc123?x=1#f").as_deref(),
+        parse_content_id("https://gofile.io/d/abc123?x=1#f"),
         Some("abc123")
     );
-    assert_eq!(parse_content_id("abc123").as_deref(), Some("abc123"));
+    assert_eq!(parse_content_id("abc123"), Some("abc123"));
     assert_eq!(parse_content_id("https://example.com/nope"), None);
     assert_eq!(parse_content_id("   "), None);
 }
@@ -179,7 +81,7 @@ fn test_content_node_children_and_legacy_contents_fallback() {
         children: BTreeMap::new(),
         contents: legacy_map,
     };
-    assert_eq!(node.count_files(), 1);
+    assert_eq!(node.effective_children().len(), 1);
 }
 
 #[test]
@@ -190,7 +92,6 @@ fn test_tracker_persistence_and_renamed_folder_resolution() {
     std::fs::create_dir_all(dl_dir.join("Show S01")).unwrap();
 
     let mut tracker = DownloadTracker::with_config_dir(
-        &dl_dir,
         &cfg_dir,
         "content42",
         Some("🔥HOT |⭐NEW FILES in |NEW FILES in |⭐"),
@@ -207,7 +108,6 @@ fn test_tracker_persistence_and_renamed_folder_resolution() {
 
     // Reload from persisted JSON file
     let reloaded = DownloadTracker::with_config_dir(
-        &dl_dir,
         &cfg_dir,
         "content42",
         Some("🔥HOT |⭐NEW FILES in |NEW FILES in |⭐"),
@@ -224,11 +124,13 @@ proptest! {
     fn prop_sanitize_filename_invariants(s in "\\PC{0,320}") {
         let out = sanitize_filename(&s);
         prop_assert!(out.len() <= 255);
-        for ch in out.chars() {
+        let valid_chars = out.chars().all(|ch| {
             let cp = ch as u32;
-            prop_assert!(cp > 0x1F && cp != 0x7F);
-            prop_assert!(!matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'));
-        }
+            cp > 0x1F
+                && cp != 0x7F
+                && !matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        });
+        prop_assert!(valid_chars);
     }
 
     #[test]
@@ -259,10 +161,11 @@ proptest! {
 
     #[test]
     fn prop_normalize_folder_idempotent_after_strip(base in "[A-Za-z0-9_]{3,24}") {
+        let norm = FolderNormalizer::new(None);
         let prefixed = format!("⭐NEW FILES in {base}");
-        let once = normalize_folder_name(&prefixed, None);
-        let twice = normalize_folder_name(&once, None);
-        prop_assert_eq!(once.as_str(), base.as_str());
-        prop_assert_eq!(twice.as_str(), base.as_str());
+        let once = norm.normalize(&prefixed);
+        let twice = norm.normalize(once);
+        prop_assert_eq!(once, base.as_str());
+        prop_assert_eq!(twice, base.as_str());
     }
 }

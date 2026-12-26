@@ -6,9 +6,9 @@
 //! 2. **Web Dashboard Server**: `gofile-dl serve [--config config.yml] [--host H] [--port P]`
 
 use clap::{Parser, Subcommand};
-use gofile_dl::client::{GoFileClient, HttpTransport, ReqwestTransport};
+use gofile_dl::client::{GoFileClient, ReqwestTransport};
 use gofile_dl::config::AppConfig;
-use gofile_dl::downloader::{execute_download, DownloadOptions, DownloadSummary, ProgressHooks};
+use gofile_dl::downloader::{execute_download, DownloadOptions, ProgressHooks};
 use gofile_dl::error::GoFileError;
 use gofile_dl::sanitize::DEFAULT_FOLDER_PATTERNS;
 use gofile_dl::tasks::TaskManager;
@@ -128,17 +128,11 @@ fn try_main() -> Result<(), GoFileError> {
     let mut cli = Cli::parse();
     match cli.command.take() {
         Some(Commands::Serve { config, host, port }) => run_server(&config, host, port),
-        None => dispatch_default_mode(cli),
+        None => match cli.url.clone() {
+            Some(url) => run_cli_download(&url, cli),
+            None => run_server(Path::new("config.yml"), None, None),
+        },
     }
-}
-
-/// Dispatches bare `gofile-dl` invocations: runs a CLI download if `URL` was supplied,
-/// or launches the web server with `config.yml` when invoked with no arguments (Docker default).
-fn dispatch_default_mode(cli: Cli) -> Result<(), GoFileError> {
-    let Some(url) = cli.url.clone() else {
-        return run_server(Path::new("config.yml"), None, None);
-    };
-    run_cli_download(&url, cli)
 }
 
 const MAX_PASSWORD_PROMPTS: usize = 3;
@@ -163,38 +157,14 @@ fn run_cli_download(url: &str, cli: Cli) -> Result<(), GoFileError> {
         folder_pattern: cli.folder_pattern,
         config_dir: None,
     };
-    let summary = execute_download_with_password_prompt(
-        &mut client,
-        url,
-        &mut opts,
-        &CliProgressLogger,
-        prompt_cli_password,
-    )?;
-    eprintln!(
-        "[gofile-dl] Completed '{}': {} downloaded, {} skipped, {} failed",
-        summary.root_name, summary.files_downloaded, summary.files_skipped, summary.files_failed
-    );
-    Ok(())
-}
 
-fn execute_download_with_password_prompt<T, F>(
-    client: &mut GoFileClient<T>,
-    url: &str,
-    opts: &mut DownloadOptions,
-    hooks: &dyn ProgressHooks,
-    mut prompt_password: F,
-) -> Result<DownloadSummary, GoFileError>
-where
-    T: HttpTransport,
-    F: FnMut(&str) -> Option<String>,
-{
     let mut attempts = 0usize;
-    loop {
-        match execute_download(client, url, opts, hooks) {
-            Ok(summary) => return Ok(summary),
+    let summary = loop {
+        match execute_download(&mut client, url, &opts, &CliProgressLogger) {
+            Ok(summary) => break summary,
             Err(GoFileError::Password(status)) if attempts < MAX_PASSWORD_PROMPTS => {
                 attempts += 1;
-                if let Some(pw) = prompt_password(&status).filter(|s| !s.is_empty()) {
+                if let Some(pw) = prompt_cli_password(&status) {
                     opts.password = Some(pw);
                     continue;
                 }
@@ -202,7 +172,12 @@ where
             }
             Err(err) => return Err(err),
         }
-    }
+    };
+    eprintln!(
+        "[gofile-dl] Completed '{}': {} downloaded, {} skipped, {} failed",
+        summary.root_name, summary.files_downloaded, summary.files_skipped, summary.files_failed
+    );
+    Ok(())
 }
 
 fn prompt_cli_password(status: &str) -> Option<String> {
@@ -266,28 +241,24 @@ fn run_server(
 
 async fn shutdown_signal() {
     #[cfg(unix)]
-    wait_unix_signal().await;
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let wait_term = async {
+            match sigterm.as_mut() {
+                Some(s) => {
+                    s.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = wait_term => {}
+        }
+    }
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
-    }
-}
-
-#[cfg(unix)]
-async fn wait_unix_signal() {
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = recv_sigterm(&mut sigterm) => {}
-    }
-}
-
-#[cfg(unix)]
-async fn recv_sigterm(sigterm: &mut Option<tokio::signal::unix::Signal>) {
-    if let Some(s) = sigterm {
-        s.recv().await;
-    } else {
-        std::future::pending::<()>().await;
     }
 }

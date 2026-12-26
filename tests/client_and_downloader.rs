@@ -332,3 +332,46 @@ fn test_bugfix_failed_download_not_marked_complete_in_incremental_tracker() {
     assert_eq!(summary2.files_downloaded, 1);
     assert_eq!(summary2.files_failed, 0);
 }
+
+#[test]
+fn test_nested_subfolders_empty_and_linkless_children() {
+    let tmp = tempdir().unwrap();
+    let mock = MockTransport::default();
+    mock.gets.lock().unwrap().extend([
+        Ok(
+            r#"{"status":"ok","data":{"type":"folder","name":"Root","children":{
+                "sub_a":{"type":"folder","name":"EmptySub"},
+                "sub_b":{"type":"folder","name":"FilesSub"}
+            }}}"#
+                .to_string(),
+        ),
+        Ok(
+            r#"{"status":"ok","data":{"type":"folder","name":"EmptySub","children":{}}}"#
+                .to_string(),
+        ),
+        Ok(
+            r#"{"status":"ok","data":{"type":"folder","name":"FilesSub","children":{
+                "f_nolink":{"type":"file","name":"nolink.bin"},
+                "f_ok":{"type":"file","name":"nested.bin","link":"https://store/nested"}
+            }}}"#
+                .to_string(),
+        ),
+    ]);
+    mock.streams.lock().unwrap().push_back(Ok(ScriptedStream {
+        status: 200,
+        content_length: Some(3),
+        body: b"TWO".to_vec(),
+    }));
+
+    let mut client =
+        GoFileClient::new(mock, Some("tok".to_string()), WebsiteTokenConfig::default());
+    let opts = DownloadOptions::new(tmp.path());
+    let summary = execute_download(&mut client, "root1234", &opts, &NoopHooks).unwrap();
+    assert_eq!(summary.files_downloaded, 1);
+    assert_eq!(summary.files_failed, 1);
+    assert!(tmp.path().join("Root/EmptySub").is_dir());
+    assert_eq!(
+        std::fs::read(tmp.path().join("Root/FilesSub/nested.bin")).unwrap(),
+        b"TWO"
+    );
+}

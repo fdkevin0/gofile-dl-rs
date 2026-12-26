@@ -17,7 +17,6 @@ use base64::Engine;
 use hmac::{Hmac, Mac};
 use serde::Serialize;
 use sha2::Sha256;
-use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -74,17 +73,19 @@ pub fn verify_csrf_token(token: &str, secret_key: &str, cfg: &CsrfConfig) -> boo
         return false;
     }
     let payload = format!("{}.{}", parts[0], parts[1]);
-    let expected = compute_hmac_hex(secret_key, &payload);
-    constant_time_eq(expected.as_bytes(), parts[2].as_bytes())
+    verify_hmac_hex(secret_key, &payload, parts[2])
+}
+
+fn hmac_key(secret: &str) -> &[u8] {
+    if secret.is_empty() {
+        b"gofile-default-key"
+    } else {
+        secret.as_bytes()
+    }
 }
 
 fn compute_hmac_hex(secret: &str, payload: &str) -> String {
-    let key = if secret.is_empty() {
-        b"gofile-default-key".as_slice()
-    } else {
-        secret.as_bytes()
-    };
-    let Ok(mut mac) = HmacSha256::new_from_slice(key) else {
+    let Ok(mut mac) = HmacSha256::new_from_slice(hmac_key(secret)) else {
         return String::new();
     };
     mac.update(payload.as_bytes());
@@ -92,16 +93,41 @@ fn compute_hmac_hex(secret: &str, payload: &str) -> String {
     encode_sha256_hex(&bytes)
 }
 
-#[inline]
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
+fn verify_hmac_hex(secret: &str, payload: &str, sig_hex: &str) -> bool {
+    if sig_hex.len() != 64 || !sig_hex.is_ascii() {
         return false;
     }
-    let mut diff = 0_u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    let mut sig = [0u8; 32];
+    for (dst, chunk) in sig.iter_mut().zip(sig_hex.as_bytes().chunks_exact(2)) {
+        let Ok(pair) = std::str::from_utf8(chunk) else {
+            return false;
+        };
+        let Ok(byte) = u8::from_str_radix(pair, 16) else {
+            return false;
+        };
+        *dst = byte;
     }
-    diff == 0
+    let Ok(mut mac) = HmacSha256::new_from_slice(hmac_key(secret)) else {
+        return false;
+    };
+    mac.update(payload.as_bytes());
+    mac.verify_slice(&sig).is_ok()
+}
+
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    // Compare fixed-length keyed MAC digests via `Mac::verify_slice` (`subtle`),
+    // avoiding both LLVM branch optimization and length timing leaks.
+    let Ok(mut mac_a) = HmacSha256::new_from_slice(b"gofile-ct-eq") else {
+        return false;
+    };
+    mac_a.update(a.as_bytes());
+    let tag_a = mac_a.finalize().into_bytes();
+
+    let Ok(mut mac_b) = HmacSha256::new_from_slice(b"gofile-ct-eq") else {
+        return false;
+    };
+    mac_b.update(b.as_bytes());
+    mac_b.verify_slice(&tag_a).is_ok()
 }
 
 /// Verifies an HTTP `Authorization: Basic <base64>` header against `auth_cfg`.
@@ -144,8 +170,7 @@ pub fn verify_basic_auth(auth_header: Option<&str>, auth_cfg: &AuthConfig) -> bo
     let Some((user, pass)) = decoded.split_once(':') else {
         return false;
     };
-    constant_time_eq(user.as_bytes(), auth_cfg.username.as_bytes())
-        && constant_time_eq(pass.as_bytes(), auth_cfg.password.as_bytes())
+    constant_time_str_eq(user, &auth_cfg.username) && constant_time_str_eq(pass, &auth_cfg.password)
 }
 
 /// Renders `templates/index.html` (preferring an on-disk override if present),
@@ -157,59 +182,6 @@ pub fn render_index_html(template_path: Option<&Path>, csrf_token: &str) -> Stri
         .unwrap_or_else(|| EMBEDDED_INDEX_HTML.to_string());
 
     raw.replace("{{ csrf_token() }}", csrf_token)
-}
-
-/// Parses an `application/x-www-form-urlencoded` payload into decoded key-value pairs.
-///
-/// # Examples
-///
-/// ```
-/// use gofile_dl::security::parse_urlencoded_fields;
-///
-/// let map = parse_urlencoded_fields(b"url=https%3A%2F%2Fgofile.io%2Fd%2Fabc&strip_emojis=true");
-/// assert_eq!(map.get("url").map(String::as_str), Some("https://gofile.io/d/abc"));
-/// assert_eq!(map.get("strip_emojis").map(String::as_str), Some("true"));
-/// ```
-#[must_use]
-pub fn parse_urlencoded_fields(bytes: &[u8]) -> HashMap<String, String> {
-    let raw = std::str::from_utf8(bytes).unwrap_or("");
-    let mut out = HashMap::new();
-    for pair in raw.split('&').filter(|s| !s.is_empty()) {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        out.insert(percent_decode(k), percent_decode(v));
-    }
-    out
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Some(decoded) = decode_hex_pair(bytes[i + 1], bytes[i + 2]) {
-                out.push(decoded);
-                i += 3;
-            } else {
-                out.push(bytes[i]);
-                i += 1;
-            }
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-#[inline]
-fn decode_hex_pair(hi: u8, lo: u8) -> Option<u8> {
-    let h = (hi as char).to_digit(16)?;
-    let l = (lo as char).to_digit(16)?;
-    Some(((h << 4) | l) as u8)
 }
 
 /// Safe `/health` host and application status payload.

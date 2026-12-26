@@ -31,7 +31,7 @@ const PAGE_SIZE: usize = 1000;
 #[serde(bound(deserialize = "T: Deserialize<'de>"))]
 struct ApiEnvelope<T> {
     status: String,
-    #[serde(default = "Option::default")]
+    #[serde(default)]
     data: Option<T>,
 }
 
@@ -106,9 +106,7 @@ impl<T: HttpTransport> GoFileClient<T> {
         &self.wt_config
     }
 
-    /// Computes `X-Website-Token` for the active account token and `window_offset`.
-    #[must_use]
-    pub fn website_token(&self, window_offset: i64) -> String {
+    fn website_token(&self, window_offset: i64) -> String {
         generate_website_token(&self.token, window_offset, &self.wt_config)
     }
 
@@ -200,6 +198,7 @@ impl<T: HttpTransport> GoFileClient<T> {
                 &page_size_str,
                 pw_hash,
                 offset,
+                "https://gofile.io/",
             ) {
                 Ok(parsed) => parsed,
                 Err(GoFileError::EdgeBlocked(ctx)) => return Err(GoFileError::EdgeBlocked(ctx)),
@@ -227,6 +226,7 @@ impl<T: HttpTransport> GoFileClient<T> {
         page_size_str: &str,
         pw_hash: Option<&str>,
         offset: i64,
+        referer: &str,
     ) -> Result<ApiEnvelope<ContentNode>, GoFileError> {
         let auth_hdr = format!("Bearer {}", self.token);
         let wt_hdr = self.website_token(offset);
@@ -237,7 +237,7 @@ impl<T: HttpTransport> GoFileClient<T> {
             ("User-Agent", self.wt_config.user_agent.as_str()),
             ("Accept", "*/*"),
             ("Origin", "https://gofile.io"),
-            ("Referer", "https://gofile.io/"),
+            ("Referer", referer),
         ];
         let mut query = vec![
             ("contentFilter", ""),
@@ -323,37 +323,13 @@ impl<T: HttpTransport> GoFileClient<T> {
         pw_hash: Option<&str>,
     ) -> Option<ContentNode> {
         let api_url = format!("{}/contents/{content_id}", self.api_base_url);
-        let auth_hdr = format!("Bearer {}", self.token);
-        let wt_hdr = self.website_token(0);
-        let api_headers = [
-            ("Authorization", auth_hdr.as_str()),
-            ("X-Website-Token", wt_hdr.as_str()),
-            ("X-BL", self.wt_config.language.as_str()),
-            ("User-Agent", self.wt_config.user_agent.as_str()),
-            ("Accept", "*/*"),
-            ("Origin", "https://gofile.io"),
-            ("Referer", page_url),
-        ];
-        let mut query = vec![
-            ("contentFilter", ""),
-            ("page", "1"),
-            ("pageSize", "1000"),
-            ("sortField", "createTime"),
-            ("sortDirection", "-1"),
-        ];
-        if let Some(h) = pw_hash {
-            query.push(("password", h));
-        }
-
-        let raw = self
-            .transport
-            .get_text(&api_url, &api_headers, &query)
+        let env = self
+            .request_contents_envelope(&api_url, "1", "1000", pw_hash, 0, page_url)
             .ok()?;
-        let env: ApiEnvelope<ContentNode> = serde_json::from_str(&raw).ok()?;
-        if env.status != "ok" {
-            return None;
-        }
-        env.data.filter(|n| n.password_status == "passwordOk")
+        (env.status == "ok")
+            .then_some(env.data)
+            .flatten()
+            .filter(|n| n.password_status == "passwordOk")
     }
 }
 

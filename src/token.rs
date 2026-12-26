@@ -6,6 +6,7 @@
 //! $$\text{wt} = \text{SHA256}\bigl(\text{ua} \mathbin{\Vert} \text{"::"} \mathbin{\Vert} \text{lang} \mathbin{\Vert} \text{"::"} \mathbin{\Vert} \text{token} \mathbin{\Vert} \text{"::"} \mathbin{\Vert} \lfloor t / 14400 \rfloor + \Delta \mathbin{\Vert} \text{"::"} \mathbin{\Vert} \text{salt}\bigr)$$
 
 use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Default browser `User-Agent` matching GoFile's expected header + token input.
@@ -20,9 +21,6 @@ pub const DEFAULT_WT_SALT: &str = "12af056dacea0b";
 
 /// Duration of one GoFile rotating website-token bucket in seconds (4 hours).
 pub const WT_WINDOW_SECONDS: i64 = 14_400;
-
-/// Lowercase hexadecimal lookup table for zero-branch digest encoding.
-const HEX_LUT: &[u8; 16] = b"0123456789abcdef";
 
 /// Configuration inputs hashed into GoFile's `X-Website-Token`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,22 +60,13 @@ fn env_or_default(key: &str, fallback: &str) -> String {
 }
 
 /// Encodes a 32-byte SHA-256 digest into a 64-character lowercase hex `String`.
-#[inline]
 #[must_use]
 pub fn encode_sha256_hex(bytes: &[u8; 32]) -> String {
-    let mut out = [0u8; 64];
-    encode_sha256_hex_into(bytes, &mut out);
-    // All bytes in `out` come from `HEX_LUT` (`0-9`, `a-f`), guaranteed valid UTF-8.
-    String::from_utf8(out.to_vec()).unwrap_or_default()
-}
-
-/// Encodes a 32-byte SHA-256 digest directly into a caller-provided 64-byte ASCII buffer.
-#[inline]
-pub fn encode_sha256_hex_into(bytes: &[u8; 32], out: &mut [u8; 64]) {
-    for (i, &b) in bytes.iter().enumerate() {
-        out[i * 2] = HEX_LUT[(b >> 4) as usize];
-        out[i * 2 + 1] = HEX_LUT[(b & 0x0F) as usize];
+    let mut out = String::with_capacity(64);
+    for &b in bytes {
+        let _ = write!(out, "{b:02x}");
     }
+    out
 }
 
 /// Computes the SHA-256 lowercase hex digest of a GoFile share password.
@@ -164,27 +153,19 @@ pub fn generate_website_token(
 
 /// Extracts a GoFile content ID from either a full share URL or a bare alphanumeric ID.
 ///
-/// Performs zero-allocation ASCII case-insensitive scanning without compiling regexes.
-///
 /// # Examples
 ///
 /// ```
 /// use gofile_dl::token::parse_content_id;
 ///
-/// assert_eq!(parse_content_id("https://gofile.io/d/abc123").as_deref(), Some("abc123"));
-/// assert_eq!(parse_content_id("http://www.gofile.io/d/XyZ9/").as_deref(), Some("XyZ9"));
-/// assert_eq!(parse_content_id("https://gofile.io/d/abc123?x=1#f").as_deref(), Some("abc123"));
-/// assert_eq!(parse_content_id("abc123").as_deref(), Some("abc123"));
+/// assert_eq!(parse_content_id("https://gofile.io/d/abc123"), Some("abc123"));
+/// assert_eq!(parse_content_id("http://www.gofile.io/d/XyZ9/"), Some("XyZ9"));
+/// assert_eq!(parse_content_id("https://gofile.io/d/abc123?x=1#f"), Some("abc123"));
+/// assert_eq!(parse_content_id("abc123"), Some("abc123"));
 /// assert_eq!(parse_content_id("https://example.com/nope"), None);
 /// ```
 #[must_use]
-pub fn parse_content_id(input: &str) -> Option<String> {
-    parse_content_id_slice(input).map(str::to_owned)
-}
-
-/// Borrowed-slice variant of [`parse_content_id`] for zero-allocation hot paths.
-#[must_use]
-pub fn parse_content_id_slice(input: &str) -> Option<&str> {
+pub fn parse_content_id(input: &str) -> Option<&str> {
     let candidate = input.trim();
     if candidate.is_empty() {
         return None;
@@ -194,10 +175,7 @@ pub fn parse_content_id_slice(input: &str) -> Option<&str> {
         return Some(id);
     }
 
-    if is_valid_content_id_token(candidate) {
-        return Some(candidate);
-    }
-    None
+    is_valid_content_id_token(candidate).then_some(candidate)
 }
 
 fn extract_gofile_url_id(candidate: &str) -> Option<&str> {

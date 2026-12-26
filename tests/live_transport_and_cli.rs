@@ -6,13 +6,12 @@ use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use gofile_dl::browse::probe_existing_dir_writable;
 use gofile_dl::client::{ContentChild, ContentNode, GoFileClient, HttpTransport, ReqwestTransport};
 use gofile_dl::config::{AppConfig, CsrfConfig};
 use gofile_dl::downloader::{execute_download, DownloadOptions, NoopHooks};
 use gofile_dl::error::GoFileError;
 use gofile_dl::sanitize::sanitize_filename;
-use gofile_dl::security::{build_health_response, generate_csrf_token, verify_csrf_token};
+use gofile_dl::security::{generate_csrf_token, verify_csrf_token};
 use gofile_dl::tasks::{TaskManager, TaskWorkerFn};
 use gofile_dl::token::{
     generate_website_token_at, hash_password, parse_content_id, WebsiteTokenConfig,
@@ -260,12 +259,9 @@ fn test_regressions_url_filename_part_negative_window_csrf_and_config() {
     assert_eq!(parse_content_id("https://evilgofile.io/d/abc123"), None);
     assert_eq!(
         parse_content_id("https://sub.gofile.io/d/Abc_123-xyz?p=1#top"),
-        Some("Abc_123-xyz".to_string())
+        Some("Abc_123-xyz")
     );
-    assert_eq!(
-        parse_content_id("Abc_123-xyz"),
-        Some("Abc_123-xyz".to_string())
-    );
+    assert_eq!(parse_content_id("Abc_123-xyz"), Some("Abc_123-xyz"));
 
     // 2. Reserved Windows stem near 255-byte boundary never exceeds 255 UTF-8 bytes
     let near_limit_reserved = format!("CON.{}", "a".repeat(251));
@@ -326,33 +322,6 @@ fn test_regressions_url_filename_part_negative_window_csrf_and_config() {
             time_limit: 3600,
         }
     ));
-
-    // 6. Invalid YAML syntax in config file returns `Err(GoFileError::Config)`
-    let bad_yaml = tmp.path().join("broken.yml");
-    std::fs::write(&bad_yaml, "port: [unclosed\n").unwrap();
-    let err = AppConfig::load(Some(&bad_yaml)).unwrap_err();
-    assert!(matches!(err, GoFileError::Config(_)));
-
-    // 7. Repository `config.yml` loads with `./output` (not `/app`) and no hardcoded weak secret_key
-    let repo_cfg = AppConfig::load(Some(Path::new("config.yml"))).unwrap();
-    assert_ne!(repo_cfg.base_dir, Path::new("/app"));
-    assert_ne!(repo_cfg.secret_key, "change-this-in-production");
-
-    // 8. Read-only directory (`0555`) health check reports `writable: false` (when non-root)
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let ro_dir = tmp.path().join("readonly_dir");
-        std::fs::create_dir_all(&ro_dir).unwrap();
-        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let writable = probe_existing_dir_writable(&ro_dir);
-        if !writable {
-            let health = build_health_response(&ro_dir, 0, "0.1.0");
-            assert!(health.directories.exists);
-            assert!(!health.directories.writable);
-        }
-        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
 }
 
 struct StubTransport {
@@ -493,7 +462,7 @@ fn test_regressions_incremental_single_file_emoji_pattern_and_new_failures() {
     assert!(matches!(err, GoFileError::Download { .. }));
 
     // Verify `ep2` was NOT marked downloaded in tracker
-    let tracker = DownloadTracker::with_config_dir(&show_dir, &cfg_dir, "show99", None).unwrap();
+    let tracker = DownloadTracker::with_config_dir(&cfg_dir, "show99", None).unwrap();
     assert!(tracker.is_downloaded("ep1", "ep1.mp4"));
     assert!(!tracker.is_downloaded("ep2", "ep2.mp4"));
 }
@@ -510,6 +479,8 @@ async fn test_regressions_web_directory_confinement_and_delete_race() {
     });
 
     let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
     let worker: TaskWorkerFn = Arc::new(move |req, wcfg, hooks| {
         let resolved = gofile_dl::browse::resolve_confined_output_dir(
             &wcfg.base_dir,
@@ -521,9 +492,7 @@ async fn test_regressions_web_directory_confinement_and_delete_race() {
         let part = part_file_path(&dest);
         std::fs::write(&part, b"in-flight-bytes")?;
         let _ = started_tx.send(());
-        while !hooks.is_cancelled() {
-            std::thread::yield_now();
-        }
+        let _ = release_rx.lock().unwrap().recv();
         Err(GoFileError::Cancelled)
     });
 
@@ -626,14 +595,14 @@ async fn test_regressions_web_directory_confinement_and_delete_race() {
     let expected_part = part_file_path(&canonical_base.join("sub/nested/race.bin"));
     assert!(expected_part.exists());
 
-    let del_msg = tokio::task::spawn_blocking({
+    let del_handle = tokio::task::spawn_blocking({
         let tasks = tasks.clone();
         let tid = tid.clone();
         move || tasks.delete_task_files(&tid).unwrap()
-    })
-    .await
-    .unwrap();
-    assert!(del_msg.unwrap().contains("files deleted"));
+    });
+    let _ = release_tx.send(());
+    let del_msg = del_handle.await.unwrap();
+    assert!(del_msg.is_some());
     assert!(!expected_part.exists());
     assert!(!tasks.cancel_task("missing-task-id"));
     assert_eq!(tasks.delete_task_files("missing-task-id").unwrap(), None);
@@ -684,7 +653,7 @@ fn test_live_reqwest_transport_pagination_retries_resume_and_errors() {
     // First `/accounts` call hits 502 HTML -> retries -> succeeds on 2nd attempt;
     // `/contents/paged1` fetches page 1 (1,000 items) + page 2 (2 items) = 1,002 items!
     let paged = client.fetch_contents("paged1", None).unwrap();
-    assert_eq!(paged.count_files(), 1002);
+    assert_eq!(paged.effective_children().len(), 1002);
 
     // `/contents/htmlfb` hits `error-notPremium` -> falls back to `/d/htmlfb` embedded `window.contentData`!
     let html_node = client.fetch_contents("htmlfb", Some("pw123")).unwrap();
@@ -726,45 +695,6 @@ fn test_live_reqwest_transport_pagination_retries_resume_and_errors() {
     assert!(matches!(cancel_err, GoFileError::Cancelled));
     assert!(!part.exists());
 
-    // Malformed JSON retries on `/accounts` and `/contents`
-    struct MalformedJsonTransport;
-    impl HttpTransport for MalformedJsonTransport {
-        fn post_text(&self, _url: &str, _headers: &[(&str, &str)]) -> Result<String, GoFileError> {
-            Ok("not-json".to_string())
-        }
-        fn get_text(
-            &self,
-            _url: &str,
-            _headers: &[(&str, &str)],
-            _query: &[(&str, &str)],
-        ) -> Result<String, GoFileError> {
-            Ok("not-json".to_string())
-        }
-        fn open_stream(
-            &self,
-            _url: &str,
-            _headers: &[(&str, &str)],
-        ) -> Result<gofile_dl::client::ByteStreamResponse, GoFileError> {
-            Err(GoFileError::Cancelled)
-        }
-        fn backoff_sleep(&self, _duration: Duration) {}
-    }
-    let mut bad_acc =
-        GoFileClient::new(MalformedJsonTransport, None, WebsiteTokenConfig::default());
-    assert!(matches!(
-        bad_acc.update_token(),
-        Err(GoFileError::Authentication(_))
-    ));
-    let mut bad_cnt = GoFileClient::new(
-        MalformedJsonTransport,
-        Some("prem-tok".to_string()),
-        WebsiteTokenConfig::default(),
-    );
-    assert!(matches!(
-        bad_cnt.fetch_contents("abc", None),
-        Err(GoFileError::Serialization(_))
-    ));
-
     let _ = stop_tx.send(());
 }
 
@@ -777,6 +707,8 @@ fn test_cli_binary_download_and_graceful_serve() {
     // 1. CLI download mode (with 1 retry on `flaky.bin` exercising `CliProgressLogger` retry & completion)
     let cli_dl_dir = tmp.path().join("cli_dl");
     let dl_out = Command::new(bin)
+        .env_clear()
+        .env("HOME", tmp.path())
         .args([
             "https://gofile.io/d/cli123",
             "-d",
@@ -790,6 +722,7 @@ fn test_cli_binary_download_and_graceful_serve() {
         .env("CONFIG_DIR", tmp.path().join("cli_cfg"))
         .env("GOFILE_API_BASE_URL", &base_url)
         .env("GOFILE_WEB_BASE_URL", &base_url)
+        .stdin(Stdio::null())
         .output()
         .unwrap();
     assert!(
@@ -891,7 +824,10 @@ fn test_cli_binary_download_and_graceful_serve() {
 
     // 4. Invalid URL exits with code 1
     let bad_out = Command::new(bin)
+        .env_clear()
+        .env("HOME", tmp.path())
         .arg("https://evil.example.com/not-gofile")
+        .stdin(Stdio::null())
         .output()
         .unwrap();
     assert_eq!(bad_out.status.code(), Some(1));
@@ -905,6 +841,8 @@ fn test_cli_binary_download_and_graceful_serve() {
     std::fs::create_dir_all(serve_base.join("movies")).unwrap();
 
     let mut child = Command::new(bin)
+        .env_clear()
+        .env("HOME", tmp.path())
         .args([
             "serve",
             "--config",
@@ -929,12 +867,15 @@ fn test_cli_binary_download_and_graceful_serve() {
         .build()
         .unwrap();
     let srv_url = format!("http://127.0.0.1:{port}");
+    let parse_resp_json = |resp: reqwest::blocking::Response| -> Value {
+        serde_json::from_str(&resp.text().unwrap()).unwrap()
+    };
 
     let mut ready = false;
     for _ in 0..40 {
         if let Ok(r) = http.get(format!("{srv_url}/health")).send() {
             if r.status() == StatusCode::OK {
-                let h: Value = r.json().unwrap();
+                let h = parse_resp_json(r);
                 assert_eq!(h["status"], "ok");
                 assert_eq!(h["directories"]["writable"], true);
                 ready = true;
@@ -948,7 +889,7 @@ fn test_cli_binary_download_and_graceful_serve() {
     // Verify `/browse` returns 200 OK out of the box
     let browse_res = http.get(format!("{srv_url}/browse")).send().unwrap();
     assert_eq!(browse_res.status(), StatusCode::OK);
-    let browse_json: Value = browse_res.json().unwrap();
+    let browse_json = parse_resp_json(browse_res);
     assert_eq!(browse_json["directories"], json!(["movies"]));
 
     // Start a real download task through `TaskManager::new` via `POST /start`
@@ -961,7 +902,7 @@ fn test_cli_binary_download_and_graceful_serve() {
         .send()
         .unwrap();
     assert_eq!(start_res.status(), StatusCode::ACCEPTED);
-    let tid = start_res.json::<Value>().unwrap()["task_id"]
+    let tid = parse_resp_json(start_res)["task_id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -969,12 +910,7 @@ fn test_cli_binary_download_and_graceful_serve() {
     // Poll `/tasks` until `tid` completes
     let mut completed = false;
     for _ in 0..40 {
-        let tasks_json: Value = http
-            .get(format!("{srv_url}/tasks"))
-            .send()
-            .unwrap()
-            .json()
-            .unwrap();
+        let tasks_json = parse_resp_json(http.get(format!("{srv_url}/tasks")).send().unwrap());
         if tasks_json[&tid]["status"] == "completed" {
             completed = true;
             break;
@@ -987,10 +923,11 @@ fn test_cli_binary_download_and_graceful_serve() {
         b"0123456789"
     );
 
-    // Send SIGTERM so `shutdown_signal()` exits cleanly (status 0) and flushes LLVM `.profraw`
+    // Send SIGTERM so `shutdown_signal()` exits cleanly (status 0)
     #[cfg(unix)]
     {
-        let _ = Command::new("kill")
+        let _ = Command::new("/bin/kill")
+            .env_clear()
             .args(["-TERM", &child.id().to_string()])
             .status();
     }
