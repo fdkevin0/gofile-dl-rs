@@ -9,7 +9,7 @@ use gofile_dl::config::{AppConfig, AuthConfig, CsrfConfig};
 use gofile_dl::downloader::{DownloadSummary, ProgressHooks};
 use gofile_dl::error::GoFileError;
 use gofile_dl::security::{generate_csrf_token, verify_basic_auth, verify_csrf_token};
-use gofile_dl::tasks::{StartTaskRequest, TaskManager, TaskWorkerFn};
+use gofile_dl::tasks::{StartTaskRequest, TaskManager, TaskStatus, TaskWorkerFn};
 use gofile_dl::web::{build_router, WebAppState};
 use http_body_util::BodyExt;
 use serde_json::Value;
@@ -74,9 +74,20 @@ async fn read_json(resp: axum::response::Response) -> Value {
 #[test]
 fn test_config_retries_clamp_and_security_rejections() {
     let mut cfg = AppConfig::default();
-    let env = HashMap::from([("DEFAULT_RETRIES".to_string(), "99".to_string())]);
+    let env = HashMap::from([
+        ("DEFAULT_RETRIES".to_string(), "99".to_string()),
+        ("MAX_CONCURRENT_DOWNLOADS".to_string(), "0".to_string()),
+    ]);
     cfg.apply_env_map(&env).unwrap();
     assert_eq!(cfg.default_retries, 10);
+    assert_eq!(cfg.max_concurrent_downloads, 1);
+
+    cfg.apply_env_map(&HashMap::from([(
+        "MAX_CONCURRENT_DOWNLOADS".to_string(),
+        "3".to_string(),
+    )]))
+    .unwrap();
+    assert_eq!(cfg.max_concurrent_downloads, 3);
 
     let strict_csrf = CsrfConfig {
         enabled: true,
@@ -628,7 +639,7 @@ async fn retry_endpoint_restarts_failed_task_with_original_request_and_enforces_
     assert_eq!(res_retry.status(), StatusCode::ACCEPTED);
     let retry_json = read_json(res_retry).await;
     assert_eq!(retry_json["task_id"], tid);
-    assert_eq!(retry_json["status"], "running");
+    assert_eq!(retry_json["status"], "queued");
 
     assert!(tasks.wait_for_task(&tid, Duration::from_secs(5)));
     let second_req = req_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -965,7 +976,7 @@ async fn task_persistence_survives_restart_recovers_interrupted_and_scrubs_secre
     let tasks3 = TaskManager::with_worker(Arc::clone(&cfg_arc), Arc::new(|_, _, _| Ok(())));
     let final_map = tasks3.list_tasks();
     assert!(!final_map.contains_key(&tid_a));
-    assert_eq!(final_map[&tid_b].status, "completed");
+    assert_eq!(final_map[&tid_b].status, TaskStatus::Completed);
     assert_eq!(final_map[&tid_b].name, "RecoveredFolder");
 }
 
@@ -1256,7 +1267,7 @@ async fn clear_completed_endpoint_removes_only_succeeded_tasks_keeps_files_and_p
     assert!(!persisted_map.contains_key(&tid_ok));
     assert!(persisted_map.contains_key(&tid_partial));
     assert!(persisted_map.contains_key(&tid_fail));
-    assert_eq!(persisted_map[&tid_active].status, "completed");
+    assert_eq!(persisted_map[&tid_active].status, TaskStatus::Completed);
 }
 
 #[tokio::test]
@@ -1494,12 +1505,39 @@ async fn password_required_error_allows_supplying_password_and_cards_expose_dest
 }
 
 #[tokio::test]
-async fn start_endpoint_spawns_deduplicated_tasks_for_multiline_urls() {
-    let tmp = tempdir().unwrap();
-    let (app, cfg, tasks) =
-        build_test_app_with_tasks(tmp.path(), false, Arc::new(|_, _, _| Ok(())));
-    let csrf = generate_csrf_token(&cfg.secret_key);
+async fn start_endpoint_creates_single_batch_task_with_serial_deduplicated_subtasks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
+    let tmp = tempdir().unwrap();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_seen = Arc::new(AtomicUsize::new(0));
+    let seen_urls = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let (if_w, ms_w, su_w) = (
+        Arc::clone(&in_flight),
+        Arc::clone(&max_seen),
+        Arc::clone(&seen_urls),
+    );
+    let worker: TaskWorkerFn = Arc::new(move |req, cfg, hooks| {
+        let cur = if_w.fetch_add(1, Ordering::SeqCst) + 1;
+        ms_w.fetch_max(cur, Ordering::SeqCst);
+        su_w.lock().unwrap().push(req.url.clone());
+        let slug = req.url.rsplit('/').next().unwrap_or("item");
+        hooks.on_name(slug);
+        hooks.on_overall_progress(100, slug);
+        hooks.on_summary(&DownloadSummary {
+            root_name: slug.to_string(),
+            root_path: cfg.base_dir.join(slug),
+            files_downloaded: 1,
+            files_skipped: 0,
+            files_failed: 0,
+        });
+        if_w.fetch_sub(1, Ordering::SeqCst);
+        Ok(())
+    });
+
+    let (app, cfg, tasks) = build_test_app_with_tasks(tmp.path(), false, worker);
+    let csrf = generate_csrf_token(&cfg.secret_key);
     let boundary = "----GoFileMultiBoundary";
     let urls = "https://gofile.io/d/alpha1\r\n\r\n  https://gofile.io/d/beta2 https://gofile.io/d/gamma3 \r\nalpha1\r\n";
     let body = format!(
@@ -1523,21 +1561,24 @@ async fn start_endpoint_spawns_deduplicated_tasks_for_multiline_urls() {
     assert_eq!(res.status(), StatusCode::ACCEPTED);
 
     let payload = read_json(res).await;
-    let ids = payload["task_ids"].as_array().unwrap();
-    assert_eq!(ids.len(), 3);
-    let tid1 = ids[0].as_str().unwrap();
-    let tid2 = ids[1].as_str().unwrap();
-    let tid3 = ids[2].as_str().unwrap();
-    assert_eq!(payload["task_id"].as_str(), Some(tid1));
+    let tid = payload["task_id"].as_str().unwrap();
+    assert_eq!(payload["subtask_count"], 3);
+    assert!(tasks.wait_for_task(tid, Duration::from_secs(5)));
+    assert_eq!(max_seen.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *seen_urls.lock().unwrap(),
+        vec![
+            "https://gofile.io/d/alpha1",
+            "https://gofile.io/d/beta2",
+            "https://gofile.io/d/gamma3",
+        ]
+    );
 
-    assert!(tasks.wait_for_task(tid1, Duration::from_secs(5)));
-    assert!(tasks.wait_for_task(tid2, Duration::from_secs(5)));
-    assert!(tasks.wait_for_task(tid3, Duration::from_secs(5)));
     let map = tasks.list_tasks();
-    assert_eq!(map.len(), 3);
-    assert_eq!(map[tid1].url, "https://gofile.io/d/alpha1");
-    assert_eq!(map[tid2].url, "https://gofile.io/d/beta2");
-    assert_eq!(map[tid3].url, "https://gofile.io/d/gamma3");
+    assert_eq!(map.len(), 1);
+    assert_eq!(map[tid].status, TaskStatus::Completed);
+    assert_eq!(map[tid].files_downloaded, 3);
+    assert_eq!(map[tid].subtasks.len(), 3);
 }
 
 #[tokio::test]
@@ -1754,4 +1795,212 @@ async fn retry_completed_task_reports_sync_summary_zeroes_skip_speed_and_loads_l
     let loaded = recovered.list_tasks();
     assert_eq!(loaded["legacy-done"].files_downloaded, 0);
     assert_eq!(loaded["legacy-done"].files_skipped, 0);
+}
+
+#[test]
+fn bounded_pool_queues_tasks_and_skips_paused_without_blocking() {
+    use std::sync::mpsc;
+
+    let tmp = tempdir().unwrap();
+    let (a_started_tx, a_started_rx) = mpsc::channel::<()>();
+    let (a_release_tx, a_release_rx) = mpsc::channel::<()>();
+    let (ran_tx, ran_rx) = mpsc::channel::<String>();
+
+    let (tx_a, tx_c, tx_b) = (ran_tx.clone(), ran_tx.clone(), ran_tx);
+    let worker = scripted_worker(vec![
+        Box::new(move |req, _, _| {
+            a_started_tx.send(()).unwrap();
+            a_release_rx.recv().unwrap();
+            tx_a.send(req.url).unwrap();
+            Ok(())
+        }),
+        Box::new(move |req, _, _| {
+            tx_c.send(req.url).unwrap();
+            Ok(())
+        }),
+        Box::new(move |req, _, _| {
+            tx_b.send(req.url).unwrap();
+            Ok(())
+        }),
+    ]);
+
+    let cfg = Arc::new(AppConfig {
+        base_dir: tmp.path().to_path_buf(),
+        ..AppConfig::default()
+    });
+    let mgr = TaskManager::with_worker(cfg, worker);
+
+    let tid_a = mgr.start_task(StartTaskRequest::new("https://gofile.io/d/qA"));
+    a_started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let tid_b = mgr.start_task(StartTaskRequest::new("https://gofile.io/d/qB"));
+    let tid_c = mgr.start_task(StartTaskRequest::new("https://gofile.io/d/qC"));
+
+    let snap = mgr.list_tasks();
+    assert_eq!(snap[&tid_a].status, TaskStatus::Running);
+    assert_eq!(snap[&tid_b].status, TaskStatus::Queued);
+    assert_eq!(snap[&tid_c].status, TaskStatus::Queued);
+
+    // Pause B while queued -> C runs ahead of paused B once A finishes.
+    assert_eq!(mgr.toggle_pause(&tid_b), Some((true, TaskStatus::Paused)));
+    a_release_tx.send(()).unwrap();
+    assert!(mgr.wait_for_task(&tid_a, Duration::from_secs(5)));
+    assert!(mgr.wait_for_task(&tid_c, Duration::from_secs(5)));
+    assert_eq!(
+        ran_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "https://gofile.io/d/qA"
+    );
+    assert_eq!(
+        ran_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "https://gofile.io/d/qC"
+    );
+    assert_eq!(mgr.list_tasks()[&tid_b].status, TaskStatus::Paused);
+
+    assert_eq!(mgr.toggle_pause(&tid_b), Some((false, TaskStatus::Queued)));
+    assert!(mgr.wait_for_task(&tid_b, Duration::from_secs(5)));
+    assert_eq!(
+        ran_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "https://gofile.io/d/qB"
+    );
+    assert_eq!(mgr.list_tasks()[&tid_b].status, TaskStatus::Completed);
+}
+
+#[tokio::test]
+async fn batch_partial_failure_subtask_unlock_retry_failed_delete_and_v2_recovery() {
+    use std::sync::mpsc;
+
+    let tmp = tempdir().unwrap();
+    let base_dir = tmp.path().join("data");
+    let config_dir = tmp.path().join("cfg");
+    std::fs::create_dir_all(&base_dir).unwrap();
+    std::fs::create_dir_all(&config_dir).unwrap();
+
+    let (ran_tx, ran_rx) = mpsc::channel::<(String, Option<String>)>();
+    let (t1, t2, t3, t4, t5) = (
+        ran_tx.clone(),
+        ran_tx.clone(),
+        ran_tx.clone(),
+        ran_tx.clone(),
+        ran_tx,
+    );
+    let worker = scripted_worker(vec![
+        Box::new(move |req, cfg, hooks| {
+            t1.send((req.url, req.password)).unwrap();
+            hooks.on_name("DirOne");
+            std::fs::create_dir_all(cfg.base_dir.join("DirOne"))?;
+            Ok(())
+        }),
+        Box::new(move |req, _, _| {
+            t2.send((req.url, req.password)).unwrap();
+            Err(GoFileError::Password("passwordRequired".to_string()))
+        }),
+        Box::new(move |req, _, _| {
+            t3.send((req.url, req.password)).unwrap();
+            Err(GoFileError::ContentNotFound("net3".to_string()))
+        }),
+        // Subtask 2 password unlock
+        Box::new(move |req, cfg, hooks| {
+            t4.send((req.url, req.password)).unwrap();
+            hooks.on_name("DirTwo");
+            std::fs::create_dir_all(cfg.base_dir.join("DirTwo"))?;
+            Ok(())
+        }),
+        // Parent Retry Failed -> only sub-3 runs
+        Box::new(move |req, cfg, hooks| {
+            t5.send((req.url, req.password)).unwrap();
+            hooks.on_name("DirThree");
+            std::fs::create_dir_all(cfg.base_dir.join("DirThree"))?;
+            Ok(())
+        }),
+    ]);
+
+    let cfg = Arc::new(AppConfig {
+        base_dir: base_dir.clone(),
+        config_dir: Some(config_dir.clone()),
+        secret_key: "batch-secret".to_string(),
+        ..AppConfig::default()
+    });
+    let tasks = TaskManager::with_worker(Arc::clone(&cfg), worker);
+    let app = build_router(WebAppState {
+        config: Arc::clone(&cfg),
+        tasks: tasks.clone(),
+        template_path: None,
+        app_version: "0.1.0-test".to_string(),
+    });
+    let csrf = generate_csrf_token(&cfg.secret_key);
+
+    let tid = tasks.start_batch(
+        StartTaskRequest::new("https://gofile.io/d/p1"),
+        vec![
+            "https://gofile.io/d/p1".to_string(),
+            "https://gofile.io/d/p2".to_string(),
+            "https://gofile.io/d/p3".to_string(),
+        ],
+    );
+    assert!(tasks.wait_for_task(&tid, Duration::from_secs(5)));
+    assert_eq!(
+        ran_rx.recv_timeout(Duration::from_secs(5)).unwrap().0,
+        "https://gofile.io/d/p1"
+    );
+    assert_eq!(
+        ran_rx.recv_timeout(Duration::from_secs(5)).unwrap().0,
+        "https://gofile.io/d/p2"
+    );
+    assert_eq!(
+        ran_rx.recv_timeout(Duration::from_secs(5)).unwrap().0,
+        "https://gofile.io/d/p3"
+    );
+
+    let snap = tasks.list_tasks();
+    assert_eq!(snap[&tid].status, TaskStatus::Partial);
+    assert!(snap[&tid].subtasks[1].password_required);
+    assert_eq!(tasks.clear_completed_tasks(), 0);
+
+    // Unlock sub-2 via HTTP endpoint -> only sub-2 runs.
+    let res_unlock = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/retry/{tid}/sub-2"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-CSRFToken", &csrf)
+                .body(Body::from(r#"{"password":"pw2"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_unlock.status(), StatusCode::ACCEPTED);
+    assert!(tasks.wait_for_task(&tid, Duration::from_secs(5)));
+    assert_eq!(
+        ran_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        (
+            "https://gofile.io/d/p2".to_string(),
+            Some("pw2".to_string())
+        )
+    );
+
+    // Reload from v2 tasks.json before retrying sub-3: sub-1 & sub-2 stay Completed, sub-3 stays Error.
+    let reloaded = TaskManager::with_worker(Arc::clone(&cfg), Arc::new(|_, _, _| Ok(())));
+    let loaded_snap = reloaded.list_tasks();
+    assert_eq!(loaded_snap[&tid].status, TaskStatus::Partial);
+    assert_eq!(loaded_snap[&tid].subtasks[0].status, TaskStatus::Completed);
+    assert_eq!(loaded_snap[&tid].subtasks[1].status, TaskStatus::Completed);
+    assert_eq!(loaded_snap[&tid].subtasks[2].status, TaskStatus::Error);
+
+    // Parent Retry Failed runs only sub-3 -> Completed, then Delete removes all 3 folders.
+    assert_eq!(
+        tasks.retry_task_with_password(&tid, None),
+        gofile_dl::tasks::RetryTaskStatus::Restarted
+    );
+    assert!(tasks.wait_for_task(&tid, Duration::from_secs(5)));
+    assert_eq!(
+        ran_rx.recv_timeout(Duration::from_secs(5)).unwrap().0,
+        "https://gofile.io/d/p3"
+    );
+    assert_eq!(tasks.list_tasks()[&tid].status, TaskStatus::Completed);
+
+    assert!(tasks.delete_task_files(&tid).unwrap().is_some());
+    assert!(!base_dir.join("DirOne").exists());
+    assert!(!base_dir.join("DirTwo").exists());
+    assert!(!base_dir.join("DirThree").exists());
 }

@@ -56,6 +56,7 @@ pub fn build_router(state: WebAppState) -> Router {
         .route("/pause/{task_id}", post(handle_pause))
         .route("/cancel/{task_id}", post(handle_cancel))
         .route("/retry/{task_id}", post(handle_retry))
+        .route("/retry/{task_id}/{subtask_id}", post(handle_retry_subtask))
         .route("/remove/{task_id}", post(handle_remove))
         .route("/delete/{task_id}", post(handle_delete))
         .route_layer(middleware::from_fn_with_state(
@@ -203,11 +204,12 @@ async fn handle_start(
     }
 
     let mut seen = HashSet::new();
-    let urls: Vec<&str> = fields
+    let urls: Vec<String> = fields
         .get("url")
         .into_iter()
         .flat_map(|s| s.split_whitespace())
         .filter(|item| seen.insert(parse_content_id(item).unwrap_or(item)))
+        .map(str::to_owned)
         .collect();
     if urls.is_empty() {
         return (
@@ -231,21 +233,12 @@ async fn handle_start(
             .into_response();
     };
 
-    let task_ids: Vec<String> = urls
-        .into_iter()
-        .map(|url| {
-            let req = build_start_request(
-                &state.config,
-                &fields,
-                url.to_string(),
-                resolved_dir.clone(),
-            );
-            state.tasks.start_task(req)
-        })
-        .collect();
+    let subtask_count = urls.len();
+    let req = build_start_request(&state.config, &fields, urls[0].clone(), resolved_dir);
+    let task_id = state.tasks.start_batch(req, urls);
     (
         StatusCode::ACCEPTED,
-        Json(json!({"task_id": task_ids[0], "task_ids": task_ids})),
+        Json(json!({"task_id": task_id, "subtask_count": subtask_count})),
     )
         .into_response()
 }
@@ -415,12 +408,46 @@ async fn handle_retry(
     match state.tasks.retry_task_with_password(&task_id, password) {
         RetryTaskStatus::Restarted => (
             StatusCode::ACCEPTED,
-            Json(json!({"task_id": task_id, "status": "running"})),
+            Json(json!({"task_id": task_id, "status": "queued"})),
         )
             .into_response(),
         RetryTaskStatus::AlreadyActive => (
             StatusCode::CONFLICT,
             Json(json!({"error": "Task is already active"})),
+        )
+            .into_response(),
+        RetryTaskStatus::NotFound => invalid_task_response(),
+    }
+}
+
+async fn handle_retry_subtask(
+    State(state): State<WebAppState>,
+    AxumPath((task_id, subtask_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    req: Request,
+) -> Response {
+    let password = match decode_optional_retry_password(&state, &headers, req).await {
+        Ok(pw) => pw,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response();
+        }
+    };
+    match state
+        .tasks
+        .retry_subtask_with_password(&task_id, &subtask_id, password)
+    {
+        RetryTaskStatus::Restarted => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "task_id": task_id,
+                "subtask_id": subtask_id,
+                "status": "queued",
+            })),
+        )
+            .into_response(),
+        RetryTaskStatus::AlreadyActive => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "Subtask is already active"})),
         )
             .into_response(),
         RetryTaskStatus::NotFound => invalid_task_response(),

@@ -91,6 +91,27 @@
         max-height: 220px;
         overflow-y: auto;
       }
+      .subtask-drawer {
+        border: 1px solid var(--frame-border);
+        border-radius: 8px;
+        background-color: var(--frame-bg);
+        max-height: 340px;
+        overflow-y: auto;
+      }
+      .subtask-row {
+        padding: 0.5rem 0.75rem;
+        border-bottom: 1px solid var(--frame-border);
+      }
+      .subtask-row:last-child {
+        border-bottom: none;
+      }
+      .border-partial {
+        border-color: #fd7e14 !important;
+      }
+      .bg-partial {
+        background-color: #fd7e14 !important;
+        color: #fff !important;
+      }
       .file-size {
         font-size: 0.8rem;
         color: var(--muted-fg);
@@ -716,12 +737,10 @@
               if (data.error) {
                 showToast(data.error, "danger");
               } else {
-                const count = Array.isArray(data.task_ids)
-                  ? data.task_ids.length
-                  : 1;
+                const count = Number(data.subtask_count) || 1;
                 showToast(
                   count > 1
-                    ? `Started ${count} downloads`
+                    ? `Started batch with ${count} links`
                     : "Download started",
                   "success",
                 );
@@ -739,14 +758,10 @@
         return document.getElementById("group-select").value;
       }
 
+      const expandedBatches = new Set();
+
       function isClearableCompleted(info) {
-        return (
-          info.status === "completed" &&
-          !(
-            Array.isArray(info.files) &&
-            info.files.some((f) => f.progress === -2)
-          )
-        );
+        return info.status === "completed";
       }
 
       function updateDashboard(tasks) {
@@ -764,8 +779,9 @@
           if (s === "completed") {
             stats.completed++;
             if (isClearableCompleted(info)) stats.clearable++;
-          } else if (s === "error") stats.errors++;
-          else stats.active++;
+          } else if (s === "error" || s === "partial") stats.errors++;
+          else if (s === "running" || s === "queued" || s === "paused")
+            stats.active++;
         }
         document.getElementById("stats-total").textContent = stats.total;
         document.getElementById("stats-completed").textContent =
@@ -819,9 +835,11 @@
               });
               [
                 ["running", "Active Tasks", "bg-warning text-dark"],
+                ["queued", "Queued Tasks", "bg-secondary text-white"],
                 ["paused", "Paused Tasks", "bg-info text-dark"],
-                ["completed", "Completed Tasks", "bg-success text-white"],
+                ["partial", "Partially Completed", "bg-partial"],
                 ["error", "Error Tasks", "bg-danger text-white"],
+                ["completed", "Completed Tasks", "bg-success text-white"],
                 ["cancelled", "Cancelled Tasks", "bg-secondary text-white"],
                 ["unknown", "Unknown Tasks", "bg-light text-dark"],
               ].forEach(([key, label, cls]) =>
@@ -879,16 +897,21 @@
       }
 
       function createTaskCard(taskId, info) {
+        const subtasks = Array.isArray(info.subtasks) ? info.subtasks : [];
+        const isBatch = subtasks.length > 0;
         const card = document.createElement("div");
         card.className = "card mb-3";
         if (info.status === "completed") card.classList.add("border-success");
+        else if (info.status === "partial") card.classList.add("border-partial");
         else if (info.status === "error") card.classList.add("border-danger");
         else if (info.status === "paused") card.classList.add("border-info");
 
         const statusBadgeClass = {
           completed: "bg-success",
+          partial: "bg-partial",
           error: "bg-danger",
           running: "bg-warning text-dark",
+          queued: "bg-secondary",
           paused: "bg-info",
           cancelled: "bg-secondary",
         };
@@ -900,15 +923,24 @@
         const badgeHTML = `<span class="badge ${statusBadgeClass[info.status] || "bg-secondary"} task-badge">${escapeHtml(info.status)}</span>`;
 
         let totalSize = 0;
-        if (info.files) info.files.forEach((f) => (totalSize += f.size || 0));
+        const allFiles = isBatch
+          ? subtasks.flatMap((s) => s.files || [])
+          : info.files || [];
+        allFiles.forEach((f) => (totalSize += f.size || 0));
         const sizeDisplay =
           totalSize > 0
             ? `<small class="text-muted ms-2">(${formatFileSize(totalSize)})</small>`
             : "";
 
+        const doneCount = subtasks.filter((s) => s.status === "completed").length;
+        const batchPill = isBatch
+          ? ` <span class="badge rounded-pill text-bg-light border ms-1">${doneCount}/${subtasks.length}</span>`
+          : "";
+
         const errorHTML =
-          info.status === "error" && info.error_message
-            ? `<div class="alert alert-danger py-2 my-2 small">${escapeHtml(info.error_message)}</div>`
+          (info.status === "error" || info.status === "partial") &&
+          info.error_message
+            ? `<div class="alert alert-${info.status === "partial" ? "warning" : "danger"} py-2 my-2 small">${escapeHtml(info.error_message)}</div>`
             : "";
 
         const downloadedCount = Number(info.files_downloaded) || 0;
@@ -930,11 +962,43 @@
           ? `<p class="mb-1 small text-muted"><i class="bi bi-check2-circle me-1"></i>${escapeHtml(syncSummaryText)}</p>`
           : "";
 
+        let progressHTML;
+        if (isBatch) {
+          const total = subtasks.length;
+          const failed = subtasks.filter(
+            (s) => s.status === "error" || s.status === "partial",
+          ).length;
+          const cancelled = subtasks.filter((s) => s.status === "cancelled").length;
+          const activeSub = subtasks.find(
+            (s) => s.status === "running" || s.status === "paused",
+          );
+          const pctDone = (doneCount / total) * 100;
+          const pctRun = activeSub
+            ? Math.max(Number(activeSub.overall_progress) || 0, Number(activeSub.progress) || 0) / total
+            : 0;
+          const pctFail = (failed / total) * 100;
+          const pctCancel = (cancelled / total) * 100;
+          progressHTML = `
+            <div class="progress-stacked mb-3" style="height: 10px;">
+              ${pctDone > 0 ? `<div class="progress" style="width: ${pctDone.toFixed(2)}%"><div class="progress-bar bg-success"></div></div>` : ""}
+              ${pctRun > 0 ? `<div class="progress" style="width: ${pctRun.toFixed(2)}%"><div class="progress-bar bg-primary${info.status === "running" ? " progress-bar-striped progress-bar-animated" : ""}"></div></div>` : ""}
+              ${pctFail > 0 ? `<div class="progress" style="width: ${pctFail.toFixed(2)}%"><div class="progress-bar bg-danger"></div></div>` : ""}
+              ${pctCancel > 0 ? `<div class="progress" style="width: ${pctCancel.toFixed(2)}%"><div class="progress-bar bg-secondary"></div></div>` : ""}
+            </div>`;
+        } else {
+          progressHTML = `
+            <div class="progress mb-3">
+              <div class="progress-bar${info.status === "running" ? " progress-bar-striped progress-bar-animated" : ""}" role="progressbar"
+                    style="width: ${Number(info.progress) || 0}%;" aria-valuenow="${Number(info.progress) || 0}"
+                    aria-valuemin="0" aria-valuemax="100">${Number(info.progress) || 0}%</div>
+            </div>`;
+        }
+
         body.innerHTML = `
           ${badgeHTML}
           <div class="d-flex justify-content-between card-header-flex">
-            <h5 class="card-title">${escapeHtml(info.name)} ${sizeDisplay}</h5>
-            <div>
+            <h5 class="card-title">${isBatch ? '<i class="bi bi-collection me-1 text-primary"></i>' : ""}${escapeHtml(info.name)}${batchPill} ${sizeDisplay}</h5>
+            <div class="text-nowrap">
               <button type="button" class="btn btn-sm btn-secondary me-1 js-remove-task" title="Remove from list">
                 <i class="bi bi-x-lg"></i>
               </button>
@@ -944,20 +1008,16 @@
             </div>
           </div>
           <p class="card-text">
-            <small class="text-muted text-break">URL: ${escapeHtml(info.url)}</small><br/>
+            ${!isBatch ? `<small class="text-muted text-break">URL: ${escapeHtml(info.url)}</small><br/>` : ""}
             ${info.directory ? `<small class="text-muted text-break">Dest: ${escapeHtml(info.directory)}</small><br/>` : ""}
             <small class="text-muted">Started: ${escapeHtml(date)}</small>
           </p>
           ${errorHTML}
-          <p class="mb-1">Folder Progress: <span class="fw-bold">${Number(info.overall_progress) || 0}%</span>
+          <p class="mb-1">${isBatch ? "Batch" : "Folder"} Progress: <span class="fw-bold">${Number(info.overall_progress) || 0}%</span>
               | Current: <span class="text-muted">${escapeHtml(info.current_folder || "N/A")}</span></p>
           ${info.download_speed ? `<p class="mb-1">Speed: <span class="text-success fw-bold">${formatFileSize(info.download_speed)}/s</span></p>` : ""}
           ${syncSummaryHTML}
-          <div class="progress mb-3">
-            <div class="progress-bar${info.status === "running" ? " progress-bar-striped progress-bar-animated" : ""}" role="progressbar"
-                  style="width: ${Number(info.progress) || 0}%;" aria-valuenow="${Number(info.progress) || 0}"
-                  aria-valuemin="0" aria-valuemax="100">${Number(info.progress) || 0}%</div>
-          </div>`;
+          ${progressHTML}`;
         body
           .querySelector(".js-remove-task")
           .addEventListener("click", () => removeTask(taskId));
@@ -1031,21 +1091,19 @@
           body.appendChild(filesList);
         }
 
+        const actionBar = document.createElement("div");
+        actionBar.className =
+          "d-flex flex-wrap justify-content-between align-items-center gap-2";
         const controls = document.createElement("div");
         controls.className = "task-controls";
-        const terminal = ["completed", "error", "cancelled"].includes(
-          info.status,
-        );
-        const hasFailedFiles =
-          Array.isArray(info.files) &&
-          info.files.some((f) => f.progress === -2);
+        const active = ["queued", "running", "paused"].includes(info.status);
         const canRetry =
           info.status === "error" ||
-          info.status === "cancelled" ||
-          (info.status === "completed" && hasFailedFiles);
+          info.status === "partial" ||
+          info.status === "cancelled";
         const needsPassword =
-          info.status === "error" && Boolean(info.password_required);
-        if (!terminal) {
+          !isBatch && info.status === "error" && Boolean(info.password_required);
+        if (active) {
           const pauseBtn = document.createElement("button");
           pauseBtn.type = "button";
           pauseBtn.className = "btn btn-warning btn-sm me-2";
@@ -1065,13 +1123,15 @@
           pwBtn.type = "button";
           pwBtn.className = "btn btn-warning btn-sm";
           pwBtn.innerHTML = `<i class="bi bi-key me-1"></i>Enter Password &amp; Retry`;
-          pwBtn.addEventListener("click", () => openPasswordModal(taskId, info));
+          pwBtn.addEventListener("click", () =>
+            openPasswordModal(taskId, null, info.name, info.url),
+          );
           controls.appendChild(pwBtn);
         } else if (canRetry) {
           const retryBtn = document.createElement("button");
           retryBtn.type = "button";
           retryBtn.className = "btn btn-primary btn-sm";
-          retryBtn.innerHTML = `<i class="bi bi-arrow-clockwise me-1"></i>Retry`;
+          retryBtn.innerHTML = `<i class="bi bi-arrow-clockwise me-1"></i>${isBatch ? "Retry Failed" : "Retry"}`;
           retryBtn.addEventListener("click", () => retryTask(taskId));
           controls.appendChild(retryBtn);
         } else if (info.status === "completed") {
@@ -1082,7 +1142,85 @@
           checkBtn.addEventListener("click", () => checkUpdates(taskId));
           controls.appendChild(checkBtn);
         }
-        body.appendChild(controls);
+        actionBar.appendChild(controls);
+
+        if (isBatch) {
+          const isExpanded = expandedBatches.has(taskId);
+          const toggleBtn = document.createElement("button");
+          toggleBtn.type = "button";
+          toggleBtn.className = "btn btn-outline-secondary btn-sm";
+          toggleBtn.innerHTML = `<i class="bi bi-chevron-${isExpanded ? "up" : "down"} me-1"></i>Subtasks (${doneCount}/${subtasks.length})`;
+          toggleBtn.addEventListener("click", () => {
+            if (expandedBatches.has(taskId)) expandedBatches.delete(taskId);
+            else expandedBatches.add(taskId);
+            loadTasks();
+          });
+          actionBar.appendChild(toggleBtn);
+        }
+        body.appendChild(actionBar);
+
+        if (isBatch && expandedBatches.has(taskId)) {
+          const drawer = document.createElement("div");
+          drawer.className = "subtask-drawer mt-3";
+          subtasks.forEach((sub) => {
+            const row = document.createElement("div");
+            row.className = "subtask-row";
+            const subPct =
+              sub.status === "completed"
+                ? 100
+                : Math.max(Number(sub.overall_progress) || 0, Number(sub.progress) || 0);
+            const barCls =
+              sub.status === "completed"
+                ? "bg-success"
+                : sub.status === "error"
+                  ? "bg-danger"
+                  : sub.status === "partial"
+                    ? "bg-partial"
+                    : "bg-primary";
+            row.innerHTML = `
+              <div class="d-flex justify-content-between align-items-start gap-2">
+                <div class="min-w-0 flex-grow-1">
+                  <div class="d-flex align-items-center text-truncate">
+                    <strong class="text-truncate">${escapeHtml(sub.name)}</strong>
+                    <span class="badge ${statusBadgeClass[sub.status] || "bg-secondary"} ms-2">${escapeHtml(sub.status)}</span>
+                  </div>
+                  <div class="small text-muted text-truncate">${escapeHtml(sub.url)}</div>
+                  ${(sub.status === "error" || sub.status === "partial") && sub.error_message ? `<div class="small text-danger mt-1">${escapeHtml(sub.error_message)}</div>` : ""}
+                </div>
+                <div class="text-end text-nowrap">
+                  <span class="small text-muted me-2">${subPct}%</span>
+                  <span class="js-sub-actions d-inline-flex gap-1"></span>
+                </div>
+              </div>
+              <div class="progress mt-1" style="height: 4px;">
+                <div class="progress-bar ${barCls}" style="width: ${sub.status === "queued" ? 0 : subPct}%"></div>
+              </div>`;
+            const subActions = row.querySelector(".js-sub-actions");
+            if (sub.id && sub.status === "error" && sub.password_required) {
+              const btn = document.createElement("button");
+              btn.type = "button";
+              btn.className = "btn btn-warning btn-sm py-0 px-2";
+              btn.innerHTML = `<i class="bi bi-key me-1"></i>Unlock`;
+              btn.addEventListener("click", () =>
+                openPasswordModal(taskId, sub.id, sub.name, sub.url),
+              );
+              subActions.appendChild(btn);
+            } else if (
+              sub.id &&
+              ["error", "partial", "cancelled"].includes(sub.status)
+            ) {
+              const btn = document.createElement("button");
+              btn.type = "button";
+              btn.className = "btn btn-outline-primary btn-sm py-0 px-2";
+              btn.innerHTML = `<i class="bi bi-arrow-clockwise me-1"></i>Retry`;
+              btn.addEventListener("click", () => retrySubtask(taskId, sub.id));
+              subActions.appendChild(btn);
+            }
+            drawer.appendChild(row);
+          });
+          body.appendChild(drawer);
+        }
+
         card.appendChild(body);
         return card;
       }
@@ -1140,14 +1278,14 @@
         });
       }
 
-      let pendingPasswordTaskId = null;
+      let pendingPasswordTarget = null;
       const passwordModalEl = document.getElementById("passwordModal");
       const retryPasswordInput = document.getElementById("retry-password-input");
       passwordModalEl.addEventListener("shown.bs.modal", () => {
         retryPasswordInput.focus();
       });
       passwordModalEl.addEventListener("hidden.bs.modal", () => {
-        pendingPasswordTaskId = null;
+        pendingPasswordTarget = null;
         retryPasswordInput.value = "";
       });
       document
@@ -1155,20 +1293,24 @@
         .addEventListener("submit", (event) => {
           event.preventDefault();
           const password = retryPasswordInput.value;
-          if (!pendingPasswordTaskId || !password) {
+          if (!pendingPasswordTarget || !password) {
             retryPasswordInput.focus();
             return;
           }
-          const taskId = pendingPasswordTaskId;
-          pendingPasswordTaskId = null;
+          const target = pendingPasswordTarget;
+          pendingPasswordTarget = null;
           retryPasswordInput.value = "";
           bootstrap.Modal.getOrCreateInstance(passwordModalEl).hide();
-          retryTask(taskId, password);
+          if (target.subtaskId) {
+            retrySubtask(target.taskId, target.subtaskId, password);
+          } else {
+            retryTask(target.taskId, password);
+          }
         });
 
-      function openPasswordModal(taskId, info) {
-        pendingPasswordTaskId = taskId;
-        const label = info.name ? `${info.name} (${info.url})` : info.url;
+      function openPasswordModal(taskId, subtaskId, name, url) {
+        pendingPasswordTarget = { taskId, subtaskId };
+        const label = name ? `${name} (${url})` : url;
         document.getElementById("password-modal-task-info").textContent = label;
         retryPasswordInput.value = "";
         bootstrap.Modal.getOrCreateInstance(passwordModalEl).show();
@@ -1180,6 +1322,16 @@
           onSuccess: () => "Task retrying",
           errorMsg: "Failed to retry task",
         });
+      }
+      function retrySubtask(taskId, subtaskId, password = null) {
+        postTaskAction(
+          `/retry/${encodeURIComponent(taskId)}/${encodeURIComponent(subtaskId)}`,
+          {
+            body: password ? { password } : undefined,
+            onSuccess: () => "Subtask retrying",
+            errorMsg: "Failed to retry subtask",
+          },
+        );
       }
       function checkUpdates(taskId) {
         postTaskAction("/retry/" + encodeURIComponent(taskId), {

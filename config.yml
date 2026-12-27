@@ -10,6 +10,7 @@ base_dir: "./output" # Base directory for downloads (overridden by BASE_DIR=/dat
 default_retries: 3 # Default retry attempts for failed downloads
 retry_delay: 5 # Seconds to wait between retries
 default_throttle: null # Default throttle in KB/s (null for unlimited)
+max_concurrent_downloads: 1 # Max parallel download workers across all tasks (overridden by MAX_CONCURRENT_DOWNLOADS)
 
 # Task retention
 task_expiry: 604800 # Seconds after which terminal tasks are auto-removed (7 days; 0 = never)
