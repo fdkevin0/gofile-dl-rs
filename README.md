@@ -90,6 +90,7 @@ docker build -t gofile-dl:latest .
 | `AUTH_PASSWORD` | Basic Auth password | `change-me-in-production` |
 | `DEFAULT_RETRIES` | Default per-file retry count (`0-10`) | `3` |
 | `RETRY_DELAY` | Seconds between transfer retries | `5` |
+| `MAX_CONCURRENT_DOWNLOADS` | Max concurrent download workers across all tasks (`>= 1`) | `1` |
 | `TASK_EXPIRY` | Seconds before completed/failed tasks are pruned (`0` = never) | `604800` |
 | `GOFILE_PREMIUM_TOKEN` | Optional GoFile premium account token | unset |
 | `GOFILE_WT_SALT` | Rotating `wt.obf.js` salt override | `12af056dacea0b` |

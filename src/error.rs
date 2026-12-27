@@ -1,8 +1,6 @@
 //! Strongly typed domain errors for GoFile authentication, content resolution,
 //! bandwidth throttling, filesystem safety, and retryable HTTP downloads.
 
-use std::error::Error;
-use std::fmt;
 use std::io;
 
 /// Unified error type for all `gofile-dl` library and runtime operations.
@@ -19,21 +17,28 @@ use std::io;
 /// };
 /// assert!(err.to_string().contains("video.mkv"));
 /// ```
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum GoFileError {
     /// Failed to obtain or validate an account or website token with GoFile.
+    #[error("Authentication error: {0}")]
     Authentication(String),
     /// Requested content ID or share URL does not exist on GoFile (`error-notFound`).
+    #[error("Content not found: {0}")]
     ContentNotFound(String),
     /// Content requires a password or the supplied password hash was rejected.
+    #[error("Password error: {0}")]
     Password(String),
     /// Input URL or bare content identifier failed validation.
+    #[error("Invalid GoFile URL or content ID: {0}")]
     InvalidUrl(String),
     /// GoFile's edge reset the TLS/TCP connection (IP or TLS fingerprint block).
+    #[error("GoFile API edge reset connection during {0}; configure GOFILE_PROXY or use a residential IP")]
     EdgeBlocked(String),
     /// GoFile's guest API rate limiter rejected requests after backoff retries.
+    #[error("GoFile rate limit persisted during {0}")]
     RateLimited(String),
     /// File transfer error tied to a specific filename and storage URL.
+    #[error("{message}: {filename} ({url})")]
     Download {
         /// Human-readable error cause.
         message: String,
@@ -43,6 +48,7 @@ pub enum GoFileError {
         url: String,
     },
     /// All configured retry attempts failed for an operation.
+    #[error("Retry attempts exhausted ({attempts} tries) for '{target}': {last_error}")]
     RetryExhausted {
         /// Number of attempts executed before giving up.
         attempts: u32,
@@ -52,64 +58,20 @@ pub enum GoFileError {
         last_error: String,
     },
     /// Operation was explicitly cancelled by caller or user signal.
+    #[error("Download cancelled")]
     Cancelled,
     /// Invalid or unsafe filesystem path (e.g. traversal outside base directory).
+    #[error("Path safety violation: {0}")]
     PathSafety(String),
     /// Configuration file or environment variable validation error.
+    #[error("Configuration error: {0}")]
     Config(String),
     /// Underlying filesystem I/O failure.
-    Io(io::Error),
+    #[error("Filesystem I/O error: {0}")]
+    Io(#[from] io::Error),
     /// JSON or YAML serialization/deserialization error.
+    #[error("Serialization error: {0}")]
     Serialization(String),
-}
-
-impl fmt::Display for GoFileError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Authentication(msg) => write!(f, "Authentication error: {msg}"),
-            Self::ContentNotFound(id) => write!(f, "Content not found: {id}"),
-            Self::Password(msg) => write!(f, "Password error: {msg}"),
-            Self::InvalidUrl(url) => write!(f, "Invalid GoFile URL or content ID: {url}"),
-            Self::EdgeBlocked(ctx) => write!(
-                f,
-                "GoFile API edge reset connection during {ctx}; configure GOFILE_PROXY or use a residential IP"
-            ),
-            Self::RateLimited(ctx) => write!(f, "GoFile rate limit persisted during {ctx}"),
-            Self::Download {
-                message,
-                filename,
-                url,
-            } => write!(f, "{message}: {filename} ({url})"),
-            Self::RetryExhausted {
-                attempts,
-                target,
-                last_error,
-            } => write!(
-                f,
-                "Retry attempts exhausted ({attempts} tries) for '{target}': {last_error}"
-            ),
-            Self::Cancelled => write!(f, "Download cancelled"),
-            Self::PathSafety(msg) => write!(f, "Path safety violation: {msg}"),
-            Self::Config(msg) => write!(f, "Configuration error: {msg}"),
-            Self::Io(err) => write!(f, "Filesystem I/O error: {err}"),
-            Self::Serialization(msg) => write!(f, "Serialization error: {msg}"),
-        }
-    }
-}
-
-impl Error for GoFileError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Io(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<io::Error> for GoFileError {
-    fn from(err: io::Error) -> Self {
-        Self::Io(err)
-    }
 }
 
 impl From<serde_json::Error> for GoFileError {

@@ -14,7 +14,39 @@ use crate::sanitize::DEFAULT_FOLDER_PATTERNS;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use uuid::Uuid;
+
+/// Lifecycle status for both parent tasks and individual subtasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskStatus {
+    Queued,
+    Running,
+    Paused,
+    Completed,
+    Partial,
+    Error,
+    Cancelled,
+}
+
+impl TaskStatus {
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Partial | Self::Error | Self::Cancelled
+        )
+    }
+
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Queued | Self::Running | Self::Paused)
+    }
+
+    #[must_use]
+    pub const fn is_clearable(self) -> bool {
+        matches!(self, Self::Completed)
+    }
+}
 
 /// Per-file transfer state serialized to the Web UI `/tasks` JSON endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -31,20 +63,23 @@ pub struct FileProgressRecord {
     pub retry_info: Option<String>,
 }
 
-/// Public task snapshot matching the exact JSON schema expected by `templates/index.html`.
+/// Public task snapshot matching the JSON schema expected by `templates/index.html`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskSnapshot {
+    /// Optional subtask identifier (present on nested subtasks, omitted on top-level tasks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// Current file transfer percentage (`0..=100`).
     pub progress: u8,
-    /// Overall folder item completion percentage (`0..=100`).
+    /// Overall folder or batch completion percentage (`0..=100`).
     pub overall_progress: u8,
-    /// Active folder display name.
+    /// Active folder or active subtask display name.
     pub current_folder: String,
     /// Estimated aggregate download speed in bytes/sec.
     pub download_speed: f64,
-    /// Lifecycle state (`"running"`, `"paused"`, `"completed"`, `"error"`, `"cancelled"`).
-    pub status: String,
-    /// Diagnostic error message when `status == "error"`.
+    /// Lifecycle state.
+    pub status: TaskStatus,
+    /// Diagnostic error message when `status` is `Error` or `Partial`.
     pub error_message: String,
     /// Original GoFile URL or content ID submitted.
     pub url: String,
@@ -68,6 +103,9 @@ pub struct TaskSnapshot {
     /// Number of files skipped (already up to date) in the latest run.
     #[serde(default)]
     pub files_skipped: usize,
+    /// Ordered subtasks for multi-URL batch tasks (omitted on single-URL tasks).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtasks: Vec<TaskSnapshot>,
     /// Resolved output path on disk (used by `/delete/{task_id}`).
     #[serde(skip_serializing)]
     pub out_path: Option<PathBuf>,
@@ -168,9 +206,7 @@ pub fn probe_existing_dir_writable(dir: &Path) -> bool {
 }
 
 fn probe_write(dir: &Path) -> Result<(), GoFileError> {
-    let probe = dir.join(format!(".gofile_probe_{}", Uuid::new_v4().simple()));
-    fs::write(&probe, b"ok")?;
-    let _ = fs::remove_file(&probe);
+    tempfile::tempfile_in(dir)?;
     Ok(())
 }
 

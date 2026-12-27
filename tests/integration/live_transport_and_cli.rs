@@ -12,7 +12,7 @@ use gofile_dl::downloader::{execute_download, DownloadOptions, NoopHooks};
 use gofile_dl::error::GoFileError;
 use gofile_dl::sanitize::sanitize_filename;
 use gofile_dl::security::{generate_csrf_token, verify_csrf_token};
-use gofile_dl::tasks::{TaskManager, TaskWorkerFn};
+use gofile_dl::tasks::{TaskManager, TaskStatus, TaskWorkerFn};
 use gofile_dl::token::{
     generate_website_token_at, hash_password, parse_content_id, WebsiteTokenConfig,
 };
@@ -598,7 +598,7 @@ async fn test_regressions_web_directory_confinement_and_delete_race() {
     .unwrap();
 
     // Pause the active task, then call `delete_task_files` while paused + mid-stream!
-    assert_eq!(tasks.toggle_pause(&tid), Some((true, "paused".to_string())));
+    assert_eq!(tasks.toggle_pause(&tid), Some((true, TaskStatus::Paused)));
     let canonical_base = std::fs::canonicalize(tmp.path()).unwrap();
     let expected_part = part_file_path(&canonical_base.join("sub/nested/race.bin"));
     assert!(expected_part.exists());

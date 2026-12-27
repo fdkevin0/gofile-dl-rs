@@ -28,6 +28,10 @@ fn test_parse_content_id_cases() {
     );
     assert_eq!(parse_content_id("abc123"), Some("abc123"));
     assert_eq!(parse_content_id("https://example.com/nope"), None);
+    assert_eq!(
+        parse_content_id("https://evil.com/gofile.io/d/abc123"),
+        None
+    );
     assert_eq!(parse_content_id("   "), None);
 }
 

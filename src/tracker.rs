@@ -10,8 +10,10 @@ use crate::sanitize::{sanitize_filename, FolderNormalizer};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tempfile::NamedTempFile;
 
 /// On-disk JSON schema for `.gofile_tracker_{id}.json` incremental sync files.
 #[derive(Debug, Serialize, Deserialize)]
@@ -135,9 +137,13 @@ impl DownloadTracker {
             files,
         };
         let encoded = serde_json::to_string_pretty(&payload)?;
-        let tmp_path = self.tracking_file.with_extension("json.tmp");
-        fs::write(&tmp_path, encoded)?;
-        fs::rename(&tmp_path, &self.tracking_file)?;
+        let parent = self
+            .tracking_file
+            .parent()
+            .unwrap_or_else(|| Path::new("."));
+        let mut tmp = NamedTempFile::new_in(parent)?;
+        tmp.write_all(encoded.as_bytes())?;
+        tmp.persist(&self.tracking_file).map_err(|e| e.error)?;
         Ok(())
     }
 

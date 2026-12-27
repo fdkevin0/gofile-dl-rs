@@ -6,8 +6,8 @@
 //! $$\text{wt} = \text{SHA256}\bigl(\text{ua} \mathbin{\Vert} \text{"::"} \mathbin{\Vert} \text{lang} \mathbin{\Vert} \text{"::"} \mathbin{\Vert} \text{token} \mathbin{\Vert} \text{"::"} \mathbin{\Vert} \lfloor t / 14400 \rfloor + \Delta \mathbin{\Vert} \text{"::"} \mathbin{\Vert} \text{salt}\bigr)$$
 
 use sha2::{Digest, Sha256};
-use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
+use url::Url;
 
 /// Default browser `User-Agent` matching GoFile's expected header + token input.
 pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
@@ -62,11 +62,7 @@ fn env_or_default(key: &str, fallback: &str) -> String {
 /// Encodes a 32-byte SHA-256 digest into a 64-character lowercase hex `String`.
 #[must_use]
 pub fn encode_sha256_hex(bytes: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(64);
-    for &b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    hex::encode(bytes)
 }
 
 /// Computes the SHA-256 lowercase hex digest of a GoFile share password.
@@ -179,26 +175,28 @@ pub fn parse_content_id(input: &str) -> Option<&str> {
 }
 
 fn extract_gofile_url_id(candidate: &str) -> Option<&str> {
-    const NEEDLE: &[u8; 12] = b"gofile.io/d/";
-    let bytes = candidate.as_bytes();
-    if bytes.len() <= NEEDLE.len() {
+    let parsed = if candidate.contains("://") {
+        Url::parse(candidate).ok()?
+    } else if candidate.contains('/') {
+        Url::parse(&format!("https://{candidate}")).ok()?
+    } else {
+        return None;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
-    for start in 0..=(bytes.len() - NEEDLE.len()) {
-        let boundary_ok = start == 0 || matches!(bytes[start - 1], b'/' | b'.');
-        if !boundary_ok || !bytes[start..start + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) {
-            continue;
-        }
-        let rest = &candidate[start + NEEDLE.len()..];
-        let end = rest
-            .find(['/', '?', '#', ' ', '\t', '\r', '\n'])
-            .unwrap_or(rest.len());
-        let id = &rest[..end];
-        if is_valid_content_id_token(id) {
-            return Some(id);
-        }
+    let host = parsed.host_str()?;
+    if host != "gofile.io" && !host.ends_with(".gofile.io") {
+        return None;
     }
-    None
+    let mut segs = parsed.path_segments()?;
+    if segs.next()? != "d" {
+        return None;
+    }
+    let id = segs.next().filter(|s| is_valid_content_id_token(s))?;
+    let marker = candidate.find("/d/")?;
+    let rest = &candidate[marker + 3..];
+    rest.starts_with(id).then_some(&rest[..id.len()])
 }
 
 #[inline]

@@ -88,6 +88,8 @@ pub struct AppConfig {
     pub retry_delay: u64,
     /// Default bandwidth limit in KB/s (`None` for unlimited).
     pub default_throttle: Option<u64>,
+    /// Maximum number of concurrent download workers across all tasks (minimum `1`, default `1`).
+    pub max_concurrent_downloads: usize,
     /// Seconds after which terminal (`completed`/`error`/`cancelled`) tasks are pruned (`0` = never).
     pub task_expiry: u64,
     /// Optional GoFile premium account token.
@@ -111,6 +113,7 @@ impl Default for AppConfig {
             default_retries: 3,
             retry_delay: 5,
             default_throttle: None,
+            max_concurrent_downloads: 1,
             task_expiry: 604_800,
             premium_token: None,
             proxy: None,
@@ -150,6 +153,7 @@ impl AppConfig {
         cfg.config_dir = cfg
             .config_dir
             .filter(|p| !p.to_string_lossy().trim().is_empty());
+        cfg.max_concurrent_downloads = cfg.max_concurrent_downloads.max(1);
         Ok(cfg)
     }
 
@@ -186,6 +190,14 @@ impl AppConfig {
             self.retry_delay = v.parse::<u64>().map_err(|e| {
                 GoFileError::Config(format!("Failed to parse RETRY_DELAY='{v}': {e}"))
             })?;
+        }
+        if let Some(v) = non_empty_env(env, "MAX_CONCURRENT_DOWNLOADS") {
+            let parsed = v.parse::<usize>().map_err(|e| {
+                GoFileError::Config(format!(
+                    "Failed to parse MAX_CONCURRENT_DOWNLOADS='{v}': {e}"
+                ))
+            })?;
+            self.max_concurrent_downloads = parsed.max(1);
         }
         if let Some(v) = non_empty_env(env, "TASK_EXPIRY") {
             self.task_expiry = v.parse::<u64>().map_err(|e| {
