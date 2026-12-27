@@ -421,23 +421,7 @@ fn local_file_matches_md5(
     Ok(digest == expected)
 }
 
-fn parse_md5_hex(hex: &str) -> Option<[u8; 16]> {
-    let bytes = hex.trim().as_bytes();
-    if bytes.len() != 32 {
-        return None;
-    }
+fn parse_md5_hex(s: &str) -> Option<[u8; 16]> {
     let mut out = [0u8; 16];
-    for (dst, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
-        *dst = (decode_hex_nibble(pair[0])? << 4) | decode_hex_nibble(pair[1])?;
-    }
-    Some(out)
-}
-
-fn decode_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+    hex::decode_to_slice(s.trim(), &mut out).ok().map(|()| out)
 }

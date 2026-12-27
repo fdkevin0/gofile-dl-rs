@@ -16,10 +16,11 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use serde::Serialize;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -94,24 +95,12 @@ fn compute_hmac_hex(secret: &str, payload: &str) -> String {
 }
 
 fn verify_hmac_hex(secret: &str, payload: &str, sig_hex: &str) -> bool {
-    if sig_hex.len() != 64
-        || !sig_hex
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    if sig_hex.bytes().any(|b| b.is_ascii_uppercase()) {
         return false;
     }
     let mut sig = [0u8; 32];
-    for (dst, chunk) in sig.iter_mut().zip(sig_hex.as_bytes().chunks_exact(2)) {
-        let hi = match chunk[0] {
-            b'0'..=b'9' => chunk[0] - b'0',
-            _ => chunk[0] - b'a' + 10,
-        };
-        let lo = match chunk[1] {
-            b'0'..=b'9' => chunk[1] - b'0',
-            _ => chunk[1] - b'a' + 10,
-        };
-        *dst = (hi << 4) | lo;
+    if hex::decode_to_slice(sig_hex, &mut sig).is_err() {
+        return false;
     }
     let Ok(mut mac) = HmacSha256::new_from_slice(hmac_key(secret)) else {
         return false;
@@ -121,19 +110,10 @@ fn verify_hmac_hex(secret: &str, payload: &str, sig_hex: &str) -> bool {
 }
 
 fn constant_time_str_eq(a: &str, b: &str) -> bool {
-    // Compare fixed-length keyed MAC digests via `Mac::verify_slice` (`subtle`),
-    // avoiding both LLVM branch optimization and length timing leaks.
-    let Ok(mut mac_a) = HmacSha256::new_from_slice(b"gofile-ct-eq") else {
-        return false;
-    };
-    mac_a.update(a.as_bytes());
-    let tag_a = mac_a.finalize().into_bytes();
-
-    let Ok(mut mac_b) = HmacSha256::new_from_slice(b"gofile-ct-eq") else {
-        return false;
-    };
-    mac_b.update(b.as_bytes());
-    mac_b.verify_slice(&tag_a).is_ok()
+    // Hash to fixed-length 32-byte digests before `subtle::ConstantTimeEq` to avoid length oracles.
+    let da = Sha256::digest(a.as_bytes());
+    let db = Sha256::digest(b.as_bytes());
+    da.as_slice().ct_eq(db.as_slice()).into()
 }
 
 /// Verifies an HTTP `Authorization: Basic <base64>` header against `auth_cfg`.
