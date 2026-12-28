@@ -33,7 +33,7 @@ concurrency:
 jobs:
   resolve:
     name: Resolve Release Version
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     outputs:
@@ -114,7 +114,7 @@ jobs:
     name: Attest & Publish GitHub Release
     needs: [resolve, docker-and-binaries]
     if: ${{ needs.resolve.outputs.should_release == 'true' && needs.resolve.outputs.mode != 'dry-run' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
       id-token: write

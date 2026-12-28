@@ -22,7 +22,7 @@ concurrency:
 jobs:
   changes:
     name: Detect Changed Paths
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
       pull-requests: read
@@ -60,7 +60,7 @@ jobs:
     name: Rust Check (fmt, clippy, test)
     needs: [changes]
     if: ${{ github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     env:
@@ -98,7 +98,7 @@ jobs:
     name: Dockerfile Lint (Checkov)
     needs: [changes]
     if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.dockerfile == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     steps:
@@ -134,7 +134,7 @@ jobs:
     name: ci-gate
     if: always()
     needs: [changes, check, dockerfile-lint, docker-pr]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions: {}
     steps:
       - name: Verify required CI jobs passed or skipped
